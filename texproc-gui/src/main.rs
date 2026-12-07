@@ -273,8 +273,10 @@ struct TextureState {
     /// Group keys that had unknowns at scan time — lets the Unassigned column
     /// show "✓ Assigned" (all resolved) versus "—" (never had unknowns).
     ever_unknown: BTreeSet<String>,
-    /// T-019 node window for one group (opened by double-clicking its name).
+    /// T-019 node window for one group (opened by double-clicking its row).
     patch_window: Option<PatchWindow>,
+    /// Imported-texture row to scroll into view on the next frame.
+    scroll_to_file: Option<usize>,
 }
 
 #[derive(Default)]
@@ -1972,16 +1974,19 @@ impl WorkflowApp {
                 .id_salt("imported_texture_list")
                 .max_height(ui.available_height() - 80.0)
                 .show(ui, |ui| {
+                    let scroll_to = self.texture.scroll_to_file.take();
                     for (index, path) in self.texture.files.iter().enumerate() {
                         let label = path
                             .file_name()
                             .and_then(|name| name.to_str())
                             .unwrap_or_default();
-                        if ui
+                        let row = ui
                             .selectable_label(self.texture.selected_files.contains(&index), label)
-                            .on_hover_text(path.display().to_string())
-                            .clicked()
-                        {
+                            .on_hover_text(path.display().to_string());
+                        if scroll_to == Some(index) {
+                            row.scroll_to_me(Some(egui::Align::Center));
+                        }
+                        if row.clicked() {
                             clicked = Some((index, path.clone()));
                         }
                     }
@@ -2943,6 +2948,7 @@ impl WorkflowApp {
         let mut preview_request = None;
         let mut assign = None;
         let mut open_patch = None;
+        let mut select_file: Option<String> = None;
         ScrollArea::both()
             .id_salt("group_table")
             .auto_shrink([false, false])
@@ -3033,6 +3039,7 @@ impl WorkflowApp {
                                         if let Some(entry) = entry {
                                             if response.on_hover_text(source_type).clicked() {
                                                 self.texture.selected_group = Some(index);
+                                                select_file = Some(entry.path.clone());
                                                 preview_request = Some((
                                                     PathBuf::from(&entry.path),
                                                     source_type.to_owned(),
@@ -3139,10 +3146,32 @@ impl WorkflowApp {
         if let Some((index, source_type)) = assign {
             self.assign_group_unknown(index, &source_type);
         }
+        if let Some(path) = select_file {
+            self.select_imported_file(&path);
+            // The texture list (left panel) was already drawn this frame.
+            ui.ctx().request_repaint();
+        }
         if let Some(index) = open_patch {
             self.texture.selected_group = Some(index);
             self.texture.patch_window = Some(PatchWindow::open(ui.ctx(), &groups[index]));
         }
+    }
+
+    /// Select (only) the imported-texture row for `path` and scroll it into
+    /// view; used when a slot square in the groups table is clicked.
+    fn select_imported_file(&mut self, path: &str) {
+        let wanted = normalized_path_key(path);
+        let Some(index) = self
+            .texture
+            .files
+            .iter()
+            .position(|file| normalized_path_key(&file.to_string_lossy()) == wanted)
+        else {
+            return;
+        };
+        self.texture.selected_files = BTreeSet::from([index]);
+        self.texture.selection_anchor = Some(index);
+        self.texture.scroll_to_file = Some(index);
     }
 
     /// Draw the T-019 node window, if open, and apply what it asks for.
@@ -3541,6 +3570,15 @@ fn fixed_cell(
     .rect
 }
 
+/// Comparable form of a Windows path: no `\\?\` prefix, backslashes,
+/// lowercase. Scan entries may be canonicalized while the import list is not.
+fn normalized_path_key(path: &str) -> String {
+    path.strip_prefix(r"\\?\")
+        .unwrap_or(path)
+        .replace('/', "\\")
+        .to_lowercase()
+}
+
 fn is_fbx(path: &Path) -> bool {
     path.extension()
         .and_then(|value| value.to_str())
@@ -3873,6 +3911,18 @@ mod physicalize_tests {
 #[cfg(test)]
 mod selection_tests {
     use super::*;
+
+    #[test]
+    fn slot_click_path_matching_ignores_verbatim_prefix_case_and_slashes() {
+        assert_eq!(
+            normalized_path_key(r"\\?\C:\Tex\Atlas_ARM.png"),
+            normalized_path_key("c:/tex/atlas_arm.png")
+        );
+        assert_ne!(
+            normalized_path_key(r"C:\Tex\Atlas_arm.png"),
+            normalized_path_key(r"C:\Tex\Atlas_normal.png")
+        );
+    }
 
     #[test]
     fn plain_ctrl_and_shift_clicks_match_convention() {
