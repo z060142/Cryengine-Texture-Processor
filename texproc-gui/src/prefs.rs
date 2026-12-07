@@ -1,9 +1,11 @@
 use std::{
+    collections::BTreeMap,
     env, fs,
     path::{Path, PathBuf},
 };
 
 use serde_json::{json, Value};
+use texproc::Routing;
 
 #[derive(Clone, Debug)]
 pub struct AppPreferences {
@@ -25,6 +27,8 @@ pub struct AppPreferences {
     pub conversion_scale: f64,
     /// GUI language code ("en" / "zh-cn"). Unknown values load back as "en".
     pub language: String,
+    /// T-019 named patch presets for the node window.
+    pub routing_presets: BTreeMap<String, Routing>,
 }
 
 impl Default for AppPreferences {
@@ -45,6 +49,7 @@ impl Default for AppPreferences {
             conversion_unit: "file".to_owned(),
             conversion_scale: 1.0,
             language: "en".to_owned(),
+            routing_presets: BTreeMap::new(),
         }
     }
 }
@@ -82,6 +87,11 @@ impl AppPreferences {
             .unwrap_or(preferences.conversion_scale);
         // Unknown / missing language codes fall back to "en".
         preferences.language = normalize_language(&string(&value, "language"));
+        // A malformed preset table is dropped rather than failing the whole load.
+        preferences.routing_presets = value
+            .get("routing_presets")
+            .and_then(|presets| serde_json::from_value(presets.clone()).ok())
+            .unwrap_or_default();
         preferences
     }
 
@@ -107,6 +117,7 @@ impl AppPreferences {
             "conversion_unit": self.conversion_unit,
             "conversion_scale": self.conversion_scale,
             "language": self.language,
+            "routing_presets": self.routing_presets,
         });
         let text = serde_json::to_string_pretty(&value)
             .expect("application preference values are serializable");

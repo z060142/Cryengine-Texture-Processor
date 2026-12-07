@@ -4,8 +4,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub mod patch;
+
 use converter::model::{ConverterModel, NodeRecord};
-use texproc::{parse_base_name, ScanEntry, ScanResult, Severity, SuffixTable};
+use texproc::{parse_base_name, Routing, ScanEntry, ScanResult, Severity, SuffixTable};
 
 /// Count the loaded model's helper/anchor nodes: meshless, non-root scene nodes.
 /// RC turns every meshless node into a CGF `NODE_HELPER` (see
@@ -257,6 +259,55 @@ impl ReviewDocument {
         }
         self.dirty = true;
         Ok(())
+    }
+
+    /// Replace one group's own patch overrides (T-019).
+    pub fn set_group_routing(&mut self, group_index: usize, routing: Routing) -> Result<(), String> {
+        let group = self
+            .scan
+            .groups
+            .get_mut(group_index)
+            .ok_or_else(|| format!("group index {group_index} is out of range"))?;
+        if group.routing != routing {
+            group.routing = routing;
+            self.dirty = true;
+        }
+        Ok(())
+    }
+
+    /// Give every group the same patch overrides; returns how many changed.
+    pub fn set_all_group_routing(&mut self, routing: &Routing) -> usize {
+        let mut changed = 0;
+        for group in &mut self.scan.groups {
+            if group.routing != *routing {
+                group.routing = routing.clone();
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.dirty = true;
+        }
+        changed
+    }
+
+    /// Patched groups' overrides by group key, to carry across a re-scan.
+    pub fn routing_by_key(&self) -> BTreeMap<String, Routing> {
+        self.scan
+            .groups
+            .iter()
+            .filter(|group| !group.routing.is_empty())
+            .map(|group| (group.key.clone(), group.routing.clone()))
+            .collect()
+    }
+
+    /// Re-apply overrides saved with [`Self::routing_by_key`] to groups with
+    /// the same key. Groups that no longer exist are dropped silently.
+    pub fn restore_routing(&mut self, routing: &BTreeMap<String, Routing>) {
+        for group in &mut self.scan.groups {
+            if let Some(saved) = routing.get(&group.key) {
+                group.routing = saved.clone();
+            }
+        }
     }
 
     pub fn save(&mut self) -> Result<(), String> {
@@ -631,5 +682,23 @@ mod tests {
                 .unwrap_err()
                 .contains("unsupported source type")
         );
+    }
+
+    #[test]
+    fn t019_group_routing_marks_dirty_and_survives_a_rescan_by_key() {
+        let mut document = ReviewDocument::from_scan(PathBuf::from("groups.json"), scan()).unwrap();
+        let routing = Routing::from_string_map([("diff.a", "src.arm.b")]).unwrap();
+        document.set_group_routing(0, routing.clone()).unwrap();
+        assert!(document.is_dirty());
+        assert!(document.set_group_routing(9, routing.clone()).is_err());
+
+        let carried = document.routing_by_key();
+        let mut rescanned = ReviewDocument::from_scan(PathBuf::new(), scan()).unwrap();
+        rescanned.restore_routing(&carried);
+        assert_eq!(rescanned.scan().groups[0].routing, routing);
+        assert!(!rescanned.is_dirty());
+
+        assert_eq!(rescanned.set_all_group_routing(&Routing::default()), 1);
+        assert!(rescanned.scan().groups[0].routing.is_empty());
     }
 }

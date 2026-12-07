@@ -2,6 +2,7 @@
 
 mod file_dialog;
 mod i18n;
+mod patch_window;
 mod prefs;
 mod rc_batch;
 mod worker;
@@ -27,6 +28,7 @@ use file_dialog::{
     choose_file_open, choose_file_save, choose_files_multi, choose_folder, choose_rc_executable,
 };
 use i18n::{fill, Language, Strings};
+use patch_window::{PatchAction, PatchWindow};
 use prefs::{embedded_texture_directory, AppPreferences};
 use texproc::{
     load_texture_settings, save_texture_settings, ArmOrder, DiffFormat, FailedGroup,
@@ -136,6 +138,7 @@ const GROUP_COLUMNS: [(&str, &str); 12] = [
 ];
 const GROUP_CELL_W: f32 = 38.0;
 const GROUP_UNKNOWN_W: f32 = 134.0;
+const GROUP_PATCH_W: f32 = 46.0;
 const GROUP_ROW_H: f32 = 26.0;
 const IMAGE_FILTER: &str = "Images (png, jpg, jpeg, tif, tiff, exr, hdr, tga, bmp, webp)\0*.png;*.jpg;*.jpeg;*.tif;*.tiff;*.exr;*.hdr;*.tga;*.bmp;*.webp\0All files (*.*)\0*.*\0";
 const FBX_FILTER: &str = "FBX models (*.fbx)\0*.fbx\0All files (*.*)\0*.*\0";
@@ -270,6 +273,8 @@ struct TextureState {
     /// Group keys that had unknowns at scan time — lets the Unassigned column
     /// show "✓ Assigned" (all resolved) versus "—" (never had unknowns).
     ever_unknown: BTreeSet<String>,
+    /// T-019 node window for one group (opened by double-clicking its name).
+    patch_window: Option<PatchWindow>,
 }
 
 #[derive(Default)]
@@ -967,13 +972,23 @@ impl WorkflowApp {
                     .and_then(|index| first_group_entry(&scan.groups[index]))
                     .map(|entry| (PathBuf::from(&entry.path), entry.source_type.clone()));
                 self.texture.review_only = unknown > 0;
+                // T-019: per-group patches survive a re-scan, matched by group key.
+                let carried_routing = self
+                    .texture
+                    .document
+                    .as_ref()
+                    .map(ReviewDocument::routing_by_key)
+                    .unwrap_or_default();
                 self.texture.document = ReviewDocument::from_scan(PathBuf::new(), scan)
                     .map_or_else(
                         |error| {
                             self.status = error;
                             None
                         },
-                        Some,
+                        |mut document| {
+                            document.restore_routing(&carried_routing);
+                            Some(document)
+                        },
                     );
                 self.status = if let Some(message) = self.texture.pending_import_status.take() {
                     message
@@ -2922,17 +2937,18 @@ impl WorkflowApp {
         // push the indicator columns out of alignment. Full-row selection /
         // amber highlights are painted as a single rect behind each row.
         let type_total = GROUP_CELL_W * GROUP_COLUMNS.len() as f32;
-        let name_w =
-            (ui.available_width() - type_total - GROUP_UNKNOWN_W - 30.0).clamp(150.0, 232.0);
+        let name_w = (ui.available_width() - type_total - GROUP_UNKNOWN_W - GROUP_PATCH_W - 30.0)
+            .clamp(150.0, 232.0);
 
         let mut preview_request = None;
         let mut assign = None;
+        let mut open_patch = None;
         ScrollArea::both()
             .id_salt("group_table")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 Grid::new("groups_grid")
-                    .num_columns(GROUP_COLUMNS.len() + 2)
+                    .num_columns(GROUP_COLUMNS.len() + 3)
                     .spacing([2.0, 3.0])
                     .min_row_height(GROUP_ROW_H)
                     .show(ui, |ui| {
@@ -2949,6 +2965,9 @@ impl WorkflowApp {
                         }
                         fixed_cell(ui, GROUP_UNKNOWN_W, GROUP_ROW_H, egui::Align::LEFT, |ui| {
                             ui.strong(t.unassigned_col);
+                        });
+                        fixed_cell(ui, GROUP_PATCH_W, GROUP_ROW_H, egui::Align::Center, |ui| {
+                            ui.strong(t.patch_col).on_hover_text(t.patch_col_hover);
                         });
                         ui.end_row();
 
@@ -2979,11 +2998,17 @@ impl WorkflowApp {
                                         egui::Label::new(RichText::new(&group.base_name).strong())
                                             .truncate()
                                             .sense(Sense::click());
-                                    if ui.add(label).on_hover_text(&group.base_name).clicked() {
+                                    let name = ui
+                                        .add(label)
+                                        .on_hover_text(format!("{}\n{}", group.base_name, t.patch_col_hover));
+                                    if name.clicked() {
                                         self.texture.selected_group = Some(index);
                                         preview_request = first_group_entry(group).map(|entry| {
                                             (PathBuf::from(&entry.path), entry.source_type.clone())
                                         });
+                                    }
+                                    if name.double_clicked() && !group.slots.is_empty() {
+                                        open_patch = Some(index);
                                     }
                                 },
                             ));
@@ -3061,6 +3086,29 @@ impl WorkflowApp {
                                     }
                                 },
                             ));
+                            row_rect = row_rect.union(fixed_cell(
+                                ui,
+                                GROUP_PATCH_W,
+                                GROUP_ROW_H,
+                                egui::Align::Center,
+                                |ui| {
+                                    if group.routing.is_empty() {
+                                        ui.weak("—");
+                                    } else {
+                                        let lines = group
+                                            .routing
+                                            .iter()
+                                            .map(|(slot, route)| format!("{} ← {route}", slot.key()))
+                                            .collect::<Vec<_>>()
+                                            .join("\n");
+                                        ui.colored_label(
+                                            Color32::from_rgb(230, 190, 60),
+                                            group.routing.len().to_string(),
+                                        )
+                                        .on_hover_text(lines);
+                                    }
+                                },
+                            ));
 
                             ui.end_row();
 
@@ -3077,6 +3125,64 @@ impl WorkflowApp {
         }
         if let Some((index, source_type)) = assign {
             self.assign_group_unknown(index, &source_type);
+        }
+        if let Some(index) = open_patch {
+            self.texture.patch_window = Some(PatchWindow::open(&groups[index]));
+        }
+    }
+
+    /// Draw the T-019 node window, if open, and apply what it asks for.
+    fn patch_window_ui(&mut self, context: &egui::Context) {
+        let t = self.t();
+        let (Some(window), Some(document)) =
+            (self.texture.patch_window.as_mut(), self.texture.document.as_mut())
+        else {
+            self.texture.patch_window = None;
+            return;
+        };
+        let Some(index) = document
+            .scan()
+            .groups
+            .iter()
+            .position(|group| group.key == window.group_key)
+        else {
+            // The group vanished in a re-scan.
+            self.texture.patch_window = None;
+            return;
+        };
+        let group = document.scan().groups[index].clone();
+        let actions = window.show(context, t, &group, &self.settings, &self.preferences.routing_presets);
+        let mut close = false;
+        let mut save_preferences = false;
+        for action in actions {
+            match action {
+                PatchAction::Commit(routing) => {
+                    if let Err(error) = document.set_group_routing(index, routing) {
+                        self.status = error;
+                    }
+                    close = true;
+                }
+                PatchAction::Cancel => close = true,
+                PatchAction::ApplyAll(routing) => {
+                    let changed = document.set_all_group_routing(&routing);
+                    self.status = fill(t.patch_applied_all, &[&changed.to_string()]);
+                }
+                PatchAction::SavePreset(name, routing) => {
+                    self.status = fill(t.patch_preset_saved, &[&name]);
+                    self.preferences.routing_presets.insert(name, routing);
+                    save_preferences = true;
+                }
+                PatchAction::DeletePreset(name) => {
+                    self.preferences.routing_presets.remove(&name);
+                    save_preferences = true;
+                }
+            }
+        }
+        if close {
+            self.texture.patch_window = None;
+        }
+        if save_preferences {
+            self.save_preferences();
         }
     }
 
@@ -3360,6 +3466,7 @@ impl eframe::App for WorkflowApp {
         self.left_panel(context);
         self.right_panel(context);
         self.central_panel(context);
+        self.patch_window_ui(context);
         self.diagnostics_popover(context);
         self.process_modal(context);
         self.export_modal(context);

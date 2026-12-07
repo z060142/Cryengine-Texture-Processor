@@ -114,3 +114,23 @@
 - **錨點 7（4K fixture 對照）本機自動略過**：fixture／uv／ImageMagick 不在本機，`t011_fixture_comparison` 顯示 passed 但實際上 return 了。需要在有 fixture 的機器上重跑。
 - `converter` 的 `cli_contract` 有 2 個失敗（`output_io_failure_exits_one`、`missing_preserve_mtl_reference_exits_two`）：`fixtures/car/car.fbx` 等檔案不在本機，跟本票無關。
 - clippy `-D warnings` 與 `cargo fmt --check` 在本票之前就不乾淨（`grouping.rs`、`io.rs`、`converter` 等）。本票新增或修改的程式碼沒有新的 clippy 問題，`routing.rs` 已 rustfmt。
+
+## 執行結果：GUI 節點視窗（2026-12-07）
+
+- `texproc-gui/src/patch.rs`（library，無 egui，可測）：左欄節點與接口、從檔案推算可用的中間層（開視窗不解碼影像）、每個目標接口的接線狀態（預設／自己接的／全域的／來源不存在／不輸出）、資料圖接到顏色插槽的判斷。
+- `texproc-gui/src/patch_window.rs`：兩欄固定的節點視窗，用 painter 畫貝茲曲線，沒加新依賴。
+  - 打開時預設 patch 已接好；這組自己改的線是黃色，來自全域設定的是藍色，來源不存在的接口是紅色並寫出原因。
+  - 拖曳接線；右鍵輸出接口：還原預設／不輸出。
+  - 底部：全部還原、套用預設集、存成預設集、刪除預設集、套用到所有組、確定、取消。改動只在按「確定」時寫回。
+- 群組表：連點兩下 group 名稱開視窗；新增「Patch」欄，顯示覆寫數，滑鼠移上去列出每條線。
+- 重新掃描（加檔案等）時，patch 依 group key 保留。
+- 預設集存在 GUI 偏好設定（`gui-state.json` 的 `routing_presets`）。
+
+### 跟票不同
+- **「套用到其他選取的 group」改成「套用到所有組」**：群組表只能單選，沒有多選可以依據。
+- **預設集不另存檔案**：存在偏好設定裡，不需要選路徑。
+
+### 驗證
+- `cargo test -p texproc-gui`：lib 17/17（新增 patch 4、ReviewDocument 1）、bin 45/45（8 ignored 為原有）。
+- 新檔案沒有 clippy 問題，已 rustfmt。
+- **還沒有實際操作過視窗**：本機的螢幕擷取抓到別的視窗，為了不操作使用者的桌面就停止了。需要業主照 DoD 的手動劇本跑一次。
