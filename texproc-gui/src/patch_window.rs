@@ -124,32 +124,72 @@ impl PatchWindow {
 
         let mut actions = Vec::new();
         let mut open = true;
-        egui::Window::new(fill(t.patch_window_title, &[&group.base_name]))
-            .id(Id::new("t019_patch_window"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_size([1000.0, 620.0])
-            .show(context, |ui| {
-                egui::TopBottomPanel::bottom("t019_patch_footer")
-                    .show_inside(ui, |ui| self.footer(ui, t, presets, &mut actions));
-                egui::SidePanel::right("t019_patch_preview")
-                    .resizable(false)
-                    .exact_width(PREVIEW_PANE_W)
-                    .show_inside(ui, |ui| self.preview_pane(ui, t, group));
-                egui::CentralPanel::default().show_inside(ui, |ui| {
-                    ui.weak(t.patch_help);
-                    ui.add_space(4.0);
-                    egui::ScrollArea::both()
-                        .id_salt("t019_patch_canvas")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| self.canvas(ui, t, group, settings));
-                });
-            });
+        let title = fill(t.patch_window_title, &[&group.base_name]);
+        // A real OS window (its own viewport): movable outside the main
+        // window, resizable and maximizable, so it also fits small desktops.
+        let builder = egui::ViewportBuilder::default()
+            .with_title(title.clone())
+            .with_inner_size([1000.0, 620.0])
+            .with_min_inner_size([560.0, 360.0]);
+        context.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("t019_patch_viewport"),
+            builder,
+            |viewport, class| {
+                if class == egui::ViewportClass::Embedded {
+                    // Backend without multi-window support: in-app window.
+                    egui::Window::new(title.clone())
+                        .id(Id::new("t019_patch_window"))
+                        .open(&mut open)
+                        .collapsible(false)
+                        .resizable(true)
+                        .default_size([1000.0, 620.0])
+                        .show(viewport, |ui| {
+                            self.contents(ui, t, group, settings, presets, &mut actions)
+                        });
+                } else {
+                    egui::CentralPanel::default().show(viewport, |ui| {
+                        self.contents(ui, t, group, settings, presets, &mut actions)
+                    });
+                    if viewport.input(|input| input.viewport().close_requested()) {
+                        open = false;
+                    }
+                }
+            },
+        );
         if !open {
             actions.push(PatchAction::Cancel);
         }
         actions
+    }
+
+    fn contents(
+        &mut self,
+        ui: &mut egui::Ui,
+        t: &Strings,
+        group: &ScanGroup,
+        settings: &TextureSettings,
+        presets: &BTreeMap<String, Routing>,
+        actions: &mut Vec<PatchAction>,
+    ) {
+        egui::TopBottomPanel::bottom("t019_patch_footer")
+            .show_inside(ui, |ui| self.footer(ui, t, presets, actions));
+        egui::SidePanel::right("t019_patch_preview")
+            .resizable(false)
+            .exact_width(PREVIEW_PANE_W)
+            .show_inside(ui, |ui| {
+                // Scrolls on short windows instead of clipping the thumbnails.
+                egui::ScrollArea::vertical()
+                    .id_salt("t019_patch_preview_scroll")
+                    .show(ui, |ui| self.preview_pane(ui, t, group));
+            });
+        egui::CentralPanel::default().show_inside(ui, |ui| {
+            ui.weak(t.patch_help);
+            ui.add_space(4.0);
+            egui::ScrollArea::both()
+                .id_salt("t019_patch_canvas")
+                .auto_shrink([false, false])
+                .show(ui, |ui| self.canvas(ui, t, group, settings));
+        });
     }
 
     fn poll_loader(&mut self) {
