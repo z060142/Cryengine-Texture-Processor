@@ -3007,9 +3007,6 @@ impl WorkflowApp {
                                             (PathBuf::from(&entry.path), entry.source_type.clone())
                                         });
                                     }
-                                    if name.double_clicked() && !group.slots.is_empty() {
-                                        open_patch = Some(index);
-                                    }
                                 },
                             ));
                             for (source_type, _) in GROUP_COLUMNS {
@@ -3112,6 +3109,22 @@ impl WorkflowApp {
 
                             ui.end_row();
 
+                            // T-019: a double-click anywhere on the highlighted
+                            // row opens the patch window (not only on the name).
+                            // `rect_contains_pointer` respects clipping and any
+                            // window on top, so clicks inside the patch window
+                            // never reach the table underneath.
+                            let row_hit = row_rect.expand2(egui::vec2(2.0, 2.0));
+                            if !group.slots.is_empty()
+                                && row_rect.is_finite()
+                                && ui.input(|input| {
+                                    input.pointer.button_double_clicked(egui::PointerButton::Primary)
+                                })
+                                && ui.rect_contains_pointer(row_hit)
+                            {
+                                open_patch = Some(index);
+                            }
+
                             if row_fill != Color32::TRANSPARENT && row_rect.is_finite() {
                                 let rect = row_rect.expand2(egui::vec2(2.0, 2.0));
                                 ui.painter()
@@ -3127,7 +3140,8 @@ impl WorkflowApp {
             self.assign_group_unknown(index, &source_type);
         }
         if let Some(index) = open_patch {
-            self.texture.patch_window = Some(PatchWindow::open(&groups[index]));
+            self.texture.selected_group = Some(index);
+            self.texture.patch_window = Some(PatchWindow::open(ui.ctx(), &groups[index]));
         }
     }
 

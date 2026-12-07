@@ -13,7 +13,8 @@ pub mod routing;
 pub mod settings;
 
 pub use batch::{
-    process_scan_group, process_scan_parallel, BatchProcessReport, FailedGroup, ProcessedGroup,
+    load_preview_sources, process_scan_group, process_scan_parallel, BatchProcessReport,
+    FailedGroup, ProcessedGroup,
 };
 pub use error::{Result, TexprocError};
 pub use grouping::{

@@ -331,16 +331,47 @@ fn physical_memory_bytes() -> Option<u64> {
     None
 }
 
+/// Decode every source of `scan_group` for a live preview, each shrunk to at
+/// most `max_dimension` (never enlarged). Same per-slot handling as the batch
+/// (alpha-plane extraction, channel checks); failures are returned, not fatal.
+pub fn load_preview_sources(
+    scan_group: &ScanGroup,
+    max_dimension: u32,
+) -> (SourceTextures, Vec<String>) {
+    let mut failures = Vec::new();
+    match load_sources_with(&scan_group.slots, |_| true, Some(max_dimension), &mut failures) {
+        Ok((sources, _)) => (sources, failures),
+        Err(error) => {
+            failures.push(error.to_string());
+            (SourceTextures::default(), failures)
+        }
+    }
+}
+
 fn load_sources(
     slots: &BTreeMap<String, ScanEntry>,
     settings: &TextureSettings,
     failures: &mut Vec<String>,
 ) -> Result<(SourceTextures, usize)> {
+    let routed = settings.routing.referenced_source_types();
+    load_sources_with(
+        slots,
+        |source_type| source_is_required(source_type, settings, &routed),
+        None,
+        failures,
+    )
+}
+
+fn load_sources_with(
+    slots: &BTreeMap<String, ScanEntry>,
+    required: impl Fn(&str) -> bool,
+    max_dimension: Option<u32>,
+    failures: &mut Vec<String>,
+) -> Result<(SourceTextures, usize)> {
     let mut sources = SourceTextures::default();
     let mut loaded = 0;
-    let routed = settings.routing.referenced_source_types();
     for (source_type, entry) in slots {
-        if !source_is_required(source_type, settings, &routed) {
+        if !required(source_type) {
             continue;
         }
         let decoded = catch_unwind(AssertUnwindSafe(|| decode_image(&entry.path)));
@@ -376,6 +407,16 @@ fn load_sources(
             }
         } else {
             image
+        };
+        let image = match max_dimension {
+            Some(maximum) => match crate::ops::resize(&image, maximum) {
+                Ok(image) => image,
+                Err(error) => {
+                    failures.push(format!("{} ({source_type}): {error}", entry.path));
+                    continue;
+                }
+            },
+            None => image,
         };
         let source = SourceImage::new(&entry.filename, image);
         loaded += 1;
@@ -666,6 +707,25 @@ mod tests {
         let routed = scan_group.routing.referenced_source_types();
         assert!(source_is_required("arm", &settings, &routed));
         assert!(!source_is_required("normal", &settings, &routed));
+    }
+
+    #[test]
+    fn t019_preview_sources_are_shrunk_to_the_preview_size() {
+        let dir = std::env::temp_dir().join(format!("texproc-t019-preview-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample_diffuse.png");
+        image::RgbImage::from_pixel(512, 128, image::Rgb([200, 100, 50])).save(&path).unwrap();
+        let mut diffuse = entry("diffuse", 512, 128, 3);
+        diffuse.path = path.to_string_lossy().into_owned();
+        let missing = entry("normal", 64, 64, 3); // path does not exist
+        let scan_group = group("sample", vec![("diffuse", diffuse), ("normal", missing)]);
+
+        let (sources, failures) = load_preview_sources(&scan_group, 256);
+        let image = &sources.diffuse.unwrap().image;
+        assert_eq!((image.width, image.height), (256, 64));
+        assert!(sources.normal.is_none());
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

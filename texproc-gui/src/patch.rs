@@ -3,8 +3,158 @@
 //! Pure data, no egui, so it is unit-testable; `patch_window.rs` draws it.
 
 use texproc::{
-    Channel, ChannelRef, IntermediateSlot, Pool, Route, Routing, ScanGroup, SourceSlot, TargetSlot,
+    process_stage1, process_stage2, Channel, ChannelRef, IntermediateSlot, OutputResolution,
+    PlanarImage, Pool, Route, Routing, ScanGroup, SourceSlot, SourceTextures, TargetSlot,
+    TextureGroup, TextureSettings,
 };
+
+/// Preview resolution of the node window (longest side, never enlarged).
+pub const PREVIEW_SIZE: u32 = 256;
+
+/// A node the preview pane can show.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum PreviewNode {
+    Source(SourceSlot),
+    Intermediate(IntermediateSlot),
+    Output(OutputKind),
+}
+
+/// The six fixed preview views.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum PreviewView {
+    Rgb,
+    Rgba,
+    R,
+    G,
+    B,
+    A,
+}
+
+impl PreviewView {
+    pub const ALL: [PreviewView; 6] = [
+        PreviewView::Rgb,
+        PreviewView::Rgba,
+        PreviewView::R,
+        PreviewView::G,
+        PreviewView::B,
+        PreviewView::A,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PreviewView::Rgb => "RGB",
+            PreviewView::Rgba => "RGBA",
+            PreviewView::R => "R",
+            PreviewView::G => "G",
+            PreviewView::B => "B",
+            PreviewView::A => "A",
+        }
+    }
+}
+
+/// Run Stage 1 + Stage 2 in memory on (already downscaled) preview sources
+/// with the draft patch laid over the global one. Nothing is written.
+pub fn compute_preview(
+    base_name: &str,
+    sources: &SourceTextures,
+    settings: &TextureSettings,
+    draft: &Routing,
+) -> Result<TextureGroup, String> {
+    let settings = TextureSettings {
+        routing: settings.routing.overlaid(draft),
+        // Sources are already at preview size; keep them as they are.
+        output_resolution: OutputResolution::Original,
+        ..settings.clone()
+    };
+    let mut group = TextureGroup {
+        base_name: base_name.to_owned(),
+        sources: sources.clone(),
+        ..TextureGroup::default()
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        process_stage1(&mut group, &settings.intermediate_settings())?;
+        process_stage2(&mut group, &settings)
+    }))
+    .map_err(|_| "preview processing panicked".to_owned())?
+    .map_err(|error| error.to_string())?;
+    Ok(group)
+}
+
+/// The image a preview node shows in a computed preview group.
+pub fn node_image(group: &TextureGroup, node: PreviewNode) -> Option<&PlanarImage> {
+    match node {
+        PreviewNode::Source(slot) => ChannelRef::source(slot, None).image(group),
+        PreviewNode::Intermediate(slot) => ChannelRef::intermediate(slot, None).image(group),
+        PreviewNode::Output(kind) => {
+            let output = &group.output;
+            match kind {
+                OutputKind::Diff => output.diff.as_ref(),
+                OutputKind::Spec => output.spec.as_ref(),
+                OutputKind::Ddna => output.ddna.as_ref(),
+                OutputKind::Displ => output.displ.as_ref(),
+                OutputKind::Emissive => output.emissive.as_ref(),
+                OutputKind::Sss => output.sss.as_ref(),
+            }
+            .map(|item| &item.image)
+        }
+    }
+}
+
+/// Opaque RGBA8 pixels of one view, or `None` when the image has no such
+/// channel (e.g. `A` of an RGB image). `RGBA` is composited over a
+/// checkerboard so transparency is visible; without alpha it equals `RGB`.
+pub fn view_pixels(image: &PlanarImage, view: PreviewView) -> Option<Vec<u8>> {
+    let channels = image.channels();
+    let byte = |value: f32| (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    let plane = |channel: Channel| {
+        channel
+            .plane_index(channels)
+            .map(|index| &image.planes[index])
+    };
+    let width = image.width as usize;
+    let mut pixels = Vec::with_capacity(image.pixel_count() * 4);
+    match view {
+        PreviewView::Rgb | PreviewView::Rgba => {
+            let (r, g, b) = (plane(Channel::R)?, plane(Channel::G)?, plane(Channel::B)?);
+            let alpha = if view == PreviewView::Rgba {
+                plane(Channel::A)
+            } else {
+                None
+            };
+            for index in 0..image.pixel_count() {
+                let (x, y) = (index % width, index / width);
+                let checker = if (x / 16 + y / 16) % 2 == 0 {
+                    0.8
+                } else {
+                    0.55
+                };
+                let mix = |value: f32| match alpha {
+                    Some(alpha) => value * alpha[index] + checker * (1.0 - alpha[index]),
+                    None => value,
+                };
+                pixels.extend([
+                    byte(mix(r[index])),
+                    byte(mix(g[index])),
+                    byte(mix(b[index])),
+                    255,
+                ]);
+            }
+        }
+        PreviewView::R | PreviewView::G | PreviewView::B | PreviewView::A => {
+            let channel = match view {
+                PreviewView::R => Channel::R,
+                PreviewView::G => Channel::G,
+                PreviewView::B => Channel::B,
+                _ => Channel::A,
+            };
+            for &value in plane(channel)? {
+                let value = byte(value);
+                pixels.extend([value, value, value, 255]);
+            }
+        }
+    }
+    Some(pixels)
+}
 
 /// One connectable output port on a source node.
 #[derive(Clone, Debug, PartialEq)]
@@ -18,6 +168,8 @@ pub struct SourcePort {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SourceNode {
     pub title: String,
+    /// What clicking the node previews.
+    pub node: PreviewNode,
     /// Stage 1 intermediate (drawn with a dashed outline, listed last).
     pub intermediate: bool,
     pub ports: Vec<SourcePort>,
@@ -32,7 +184,7 @@ pub struct TargetNode {
     pub slots: &'static [(TargetSlot, &'static str)],
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum OutputKind {
     Diff,
     Spec,
@@ -139,6 +291,7 @@ pub fn source_nodes(group: &ScanGroup, process_metallic: bool) -> Vec<SourceNode
         }));
         nodes.push(SourceNode {
             title: entry.filename.clone(),
+            node: PreviewNode::Source(slot),
             intermediate: false,
             ports,
         });
@@ -155,6 +308,7 @@ pub fn source_nodes(group: &ScanGroup, process_metallic: bool) -> Vec<SourceNode
         };
         nodes.push(SourceNode {
             title: slot.key().to_owned(),
+            node: PreviewNode::Intermediate(slot),
             intermediate: true,
             ports: vec![SourcePort {
                 label,
@@ -429,6 +583,73 @@ mod tests {
         );
         // ARM is 3-channel: its alpha port does not exist.
         assert!(!reference_available(&atlas, &reference("src.arm.a"), true));
+    }
+
+    #[test]
+    fn preview_runs_the_pipeline_with_the_draft_patch() {
+        let image = |planes: Vec<Vec<f32>>| PlanarImage::new(2, 1, planes).unwrap();
+        let sources = SourceTextures {
+            diffuse: Some(texproc::SourceImage::new(
+                "Atlas_diffuse.png",
+                image(vec![vec![0.8, 0.6], vec![0.4, 0.3], vec![0.2, 0.1]]),
+            )),
+            arm: Some(texproc::SourceImage::new(
+                "Atlas_arm.png",
+                image(vec![vec![1.0, 1.0], vec![0.5, 0.5], vec![0.25, 0.75]]),
+            )),
+            ..SourceTextures::default()
+        };
+        let settings = TextureSettings::default();
+        let plain = compute_preview("Atlas", &sources, &settings, &Routing::default()).unwrap();
+        assert_eq!(
+            node_image(&plain, PreviewNode::Output(OutputKind::Diff))
+                .unwrap()
+                .channels(),
+            3
+        );
+
+        let draft = Routing::from_string_map([("diff.a", "src.arm.b")]).unwrap();
+        let patched = compute_preview("Atlas", &sources, &settings, &draft).unwrap();
+        let diff = node_image(&patched, PreviewNode::Output(OutputKind::Diff)).unwrap();
+        assert_eq!(diff.planes[3], vec![0.25, 0.75]);
+        assert!(node_image(&patched, PreviewNode::Intermediate(IntermediateSlot::Ao)).is_some());
+        assert!(node_image(&patched, PreviewNode::Output(OutputKind::Sss)).is_none());
+    }
+
+    #[test]
+    fn view_pixels_split_channels_and_report_missing_ones() {
+        let rgb = PlanarImage::new(1, 1, vec![vec![1.0], vec![0.5], vec![0.0]]).unwrap();
+        assert_eq!(
+            view_pixels(&rgb, PreviewView::Rgb).unwrap(),
+            vec![255, 128, 0, 255]
+        );
+        assert_eq!(
+            view_pixels(&rgb, PreviewView::Rgba).unwrap(),
+            vec![255, 128, 0, 255]
+        );
+        assert_eq!(
+            view_pixels(&rgb, PreviewView::G).unwrap(),
+            vec![128, 128, 128, 255]
+        );
+        assert!(view_pixels(&rgb, PreviewView::A).is_none());
+
+        let gray = PlanarImage::new(1, 1, vec![vec![0.2]]).unwrap();
+        assert_eq!(
+            view_pixels(&gray, PreviewView::Rgb).unwrap(),
+            vec![51, 51, 51, 255]
+        );
+
+        // Fully transparent pixel shows the checkerboard, not the colour.
+        let rgba =
+            PlanarImage::new(1, 1, vec![vec![1.0], vec![0.0], vec![0.0], vec![0.0]]).unwrap();
+        assert_eq!(
+            view_pixels(&rgba, PreviewView::Rgba).unwrap(),
+            vec![204, 204, 204, 255]
+        );
+        assert_eq!(
+            view_pixels(&rgba, PreviewView::A).unwrap(),
+            vec![0, 0, 0, 255]
+        );
     }
 
     #[test]
