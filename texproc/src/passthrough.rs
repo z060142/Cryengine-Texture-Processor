@@ -1,25 +1,18 @@
-//! HDR/EXR passthrough staging (T-015).
+//! HDR passthrough staging (T-015).
 //!
-//! Unclassified `.hdr` and `.exr` environment maps are staged into
-//! the output directory as Radiance `.hdr`, so RC can treat them as its special
-//! cubemap-HDR case in CryEngine. `.hdr` is copied byte-for-byte; `.exr` is
-//! decoded (full HDR range preserved — the `PlanarImage` path clamps to `0..=1`
-//! and must not be used here) and re-encoded as Radiance `.hdr`. The user's
-//! source file is never modified or deleted.
+//! Radiance `.hdr` environment maps are the only special case: they are copied
+//! byte-for-byte into the output directory so RC can treat them as its
+//! cubemap-HDR case in CryEngine. OpenEXR is an ordinary texture format and goes
+//! through the normal suffix classification and TIF pipeline like PNG/TIFF.
+//! The user's source file is never modified or deleted.
 
-use std::{
-    fs::File,
-    io::BufWriter,
-    path::{Path, PathBuf},
-};
-
-use image::{codecs::hdr::HdrEncoder, Rgb};
+use std::path::{Path, PathBuf};
 
 use crate::error::{Result, TexprocError};
 
-/// True for input extensions that bypass the TIF pipeline and stage as HDR.
+/// True for input extensions that bypass the TIF pipeline (Radiance `.hdr`).
 pub fn is_passthrough_ext(ext: &str) -> bool {
-    matches!(ext.to_ascii_lowercase().as_str(), "hdr" | "exr")
+    ext.eq_ignore_ascii_case("hdr")
 }
 
 /// True when `path`'s extension is a passthrough format.
@@ -29,10 +22,15 @@ pub fn is_passthrough_path(path: &Path) -> bool {
         .is_some_and(is_passthrough_ext)
 }
 
-/// Stage one passthrough input into `output_dir`, returning the written `.hdr`
-/// path. `.hdr` is copied verbatim; `.exr` is transcoded to Radiance `.hdr`.
-/// The source file is untouched.
+/// Stage one `.hdr` input into `output_dir` as a verbatim copy, returning the
+/// written path. The source file is untouched.
 pub fn stage_passthrough(src: &Path, output_dir: &Path) -> Result<PathBuf> {
+    if !is_passthrough_path(src) {
+        return Err(TexprocError::new(format!(
+            "not a passthrough format (only .hdr): {}",
+            src.display()
+        )));
+    }
     std::fs::create_dir_all(output_dir)?;
     let stem = src
         .file_stem()
@@ -41,53 +39,19 @@ pub fn stage_passthrough(src: &Path, output_dir: &Path) -> Result<PathBuf> {
             TexprocError::new(format!("passthrough input has no file stem: {}", src.display()))
         })?;
     let dest = output_dir.join(format!("{stem}.hdr"));
-    let ext = src
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    match ext.as_str() {
-        "hdr" => {
-            std::fs::copy(src, &dest).map_err(|error| {
-                TexprocError::new(format!("failed to copy {}: {error}", src.display()))
-            })?;
-        }
-        "exr" => exr_to_hdr(src, &dest)?,
-        other => {
-            return Err(TexprocError::new(format!(
-                "not a passthrough format: `.{other}`"
-            )))
-        }
-    }
+    std::fs::copy(src, &dest).map_err(|error| {
+        TexprocError::new(format!("failed to copy {}: {error}", src.display()))
+    })?;
     Ok(dest)
-}
-
-/// Decode an OpenEXR and write it as Radiance `.hdr`, preserving the HDR range
-/// (values above 1.0 survive — no `PlanarImage` clamp).
-fn exr_to_hdr(src: &Path, dest: &Path) -> Result<()> {
-    let source = crate::exr_io::read_pixels(src)?;
-    let (width, height) = (source.width, source.height);
-    let pixels = (0..source.planes[0].len()).map(|index| {
-        Rgb(std::array::from_fn(|channel| {
-            let plane = if source.planes.len() >= 3 { channel } else { 0 };
-            source.planes[plane][index].max(0.0)
-        }))
-    }).collect::<Vec<_>>();
-    let writer = BufWriter::new(File::create(dest).map_err(|error| {
-        TexprocError::new(format!("failed to create {}: {error}", dest.display()))
-    })?);
-    HdrEncoder::new(writer).encode(&pixels, width as usize, height as usize)?;
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::BufReader;
+    use std::fs::File;
+    use std::io::BufWriter;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use image::codecs::{hdr::HdrDecoder, openexr::OpenExrEncoder};
-    use image::{DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder};
-    // ImageDecoder brings `dimensions()`/`from_decoder` into scope.
+    use image::{codecs::hdr::HdrEncoder, Rgb};
 
     use super::*;
 
@@ -103,52 +67,14 @@ mod tests {
         dir
     }
 
-    /// Anchor 1: an EXR with known f32 values (including HDR values above 1.0)
-    /// transcodes to Radiance `.hdr` and reads back within RGBE precision.
+    /// EXR is an ordinary texture now: staging it as an env map is refused.
     #[test]
-    fn exr_to_hdr_roundtrip_preserves_values_within_rgbe_precision() {
+    fn exr_is_not_staged_as_passthrough() {
         let dir = temp_dir();
         let exr = dir.join("probe.exr");
-        // Two pixels, RGB, spanning below and above 1.0 with non-power-of-two
-        // values so RGBE's shared-exponent quantization is actually exercised.
-        let samples: [f32; 6] = [0.3, 0.7, 1.3, 5.1, 2.9, 0.15];
-        let bytes = samples
-            .iter()
-            .flat_map(|sample| sample.to_ne_bytes())
-            .collect::<Vec<_>>();
-        OpenExrEncoder::new(BufWriter::new(File::create(&exr).unwrap()))
-            .write_image(&bytes, 2, 1, ExtendedColorType::Rgb32F)
-            .unwrap();
-
-        let hdr = stage_passthrough(&exr, &dir).unwrap();
-        assert_eq!(hdr, dir.join("probe.hdr"));
-
-        // Read the Radiance HDR back to f32 and compare within RGBE tolerance.
-        let decoder = HdrDecoder::new(BufReader::new(File::open(&hdr).unwrap())).unwrap();
-        assert_eq!(decoder.dimensions(), (2, 1));
-        let decoded = DynamicImage::from_decoder(decoder).unwrap().to_rgb32f();
-        for pixel_index in 0..2u32 {
-            let expected = &samples[pixel_index as usize * 3..pixel_index as usize * 3 + 3];
-            let actual = decoded.get_pixel(pixel_index, 0).0;
-            // RGBE stores one 8-bit exponent per pixel, so every channel's
-            // absolute step is set by the pixel's largest channel. The error
-            // bound is therefore (pixel max) / 128, not per-channel.
-            let pixel_max = expected.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-            let tolerance = (pixel_max / 128.0).max(1.0 / 128.0);
-            for channel in 0..3 {
-                let delta = (actual[channel] - expected[channel]).abs();
-                eprintln!(
-                    "rgbe px{pixel_index} ch{channel}: expected {} -> {} (|Δ|={delta:.6}, tol={tolerance:.6})",
-                    expected[channel], actual[channel]
-                );
-                assert!(
-                    delta <= tolerance,
-                    "px{pixel_index} ch{channel}: {} vs {} (tol {tolerance})",
-                    actual[channel],
-                    expected[channel]
-                );
-            }
-        }
+        std::fs::write(&exr, b"not staged").unwrap();
+        assert!(stage_passthrough(&exr, &dir).is_err());
+        assert!(!dir.join("probe.hdr").exists());
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -180,11 +106,12 @@ mod tests {
     fn passthrough_extension_predicate_is_case_insensitive() {
         assert!(is_passthrough_ext("hdr"));
         assert!(is_passthrough_ext("HDR"));
-        assert!(is_passthrough_ext("exr"));
-        assert!(is_passthrough_ext("Exr"));
+        assert!(!is_passthrough_ext("exr"));
+        assert!(!is_passthrough_ext("Exr"));
         assert!(!is_passthrough_ext("png"));
         assert!(!is_passthrough_ext("tif"));
         assert!(is_passthrough_path(Path::new(r"C:\a\sky.HDR")));
         assert!(!is_passthrough_path(Path::new(r"C:\a\wall_diff.png")));
+        assert!(!is_passthrough_path(Path::new(r"C:\a\studio_4k.exr")));
     }
 }

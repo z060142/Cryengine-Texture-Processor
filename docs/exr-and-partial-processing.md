@@ -1,13 +1,13 @@
 # EXR 與部分成功處理
 
-EXR 材質貼圖依後綴辨識、合組，使用原生 EXR 通道解碼；不再要求檔案一定含有 RGB 通道。匯入、預覽、材質處理與環境圖暫存共用解碼邏輯。
+EXR 一律當作一般貼圖處理：和 PNG/TIFF 一樣讀取標頭、依後綴辨識並合組，再走 TIF 流程，使用原生 EXR 通道解碼，不要求檔案一定含有 RGB 通道。匯入、預覽與材質處理共用解碼邏輯。只有 Radiance `.hdr` 會被特殊對待（見下）。
 
 - 支援單通道（如 Y、R、Z、roughness）、Y+A、RGB、RGBA，以及帶前綴的 RGB/A 通道。優先使用無前綴通道，再使用同一前綴的完整通道組，不跨前綴拼湊 RGB。
-- 支援 HALF、FLOAT、UINT。材質處理沿用既有 0–1 浮點值範圍，Y+A 轉成 RGBA；環境圖轉 HDR 保留大於 1 的亮度。NaN/Infinity 會回報來源錯誤。
-- 無材質後綴的 EXR 與 Radiance HDR 保留環境圖處理路徑。預覽現在也能解碼 Radiance HDR。
+- 支援 HALF、FLOAT、UINT。一律套用材質處理的 0–1 浮點值範圍（大於 1 的值會被截斷），Y+A 轉成 RGBA。NaN/Infinity 會回報來源錯誤。
+- 只有 Radiance `.hdr` 走環境圖路徑：原封不動複製到輸出目錄，交給 RC 的 cubemap-HDR 處理。EXR 不再轉成 `.hdr`；沒有材質後綴的 EXR 和沒有後綴的 PNG 一樣列為未分類項目（會觸發 CLI 退出碼 3 的分組檢查，可用 `--allow-unknown` 略過，或在 GUI 指定類型）。要把 EXR 當環境圖使用，請先轉成 `.hdr`。預覽也能解碼 Radiance HDR。
 - `_nor_gl_4k.exr` 依 OpenGL 法線慣例轉換綠色通道；roughness 單通道可用於 DDNA 的 gloss alpha。
 
-自動測試涵蓋 Uncompressed、RLE、ZIP1、ZIP16、PIZ、PXR24、B44、B44A、DWAA、DWAB，各自測試 scanline 與 tiled 寫入／讀回。另驗證單通道與混合精度、命名通道及 HDR 暫存亮度。
+自動測試涵蓋 Uncompressed、RLE、ZIP1、ZIP16、PIZ、PXR24、B44、B44A、DWAA、DWAB，各自測試 scanline 與 tiled 寫入／讀回。另驗證單通道與混合精度、命名通道，以及 EXR 不會被當成環境圖暫存。
 
 目前明確邊界：讀取第一個可讀取的非 deep part 與最大解析度；沒有提供 multipart/layer/mipmap 選擇介面。Deep EXR、通道子採樣及無法確定用途的任意多通道配置會回報錯誤，不會猜測或聲稱已支援所有 EXR 變體。原生讀取 API 見 [exr 文件](https://docs.rs/exr/1.74.2/exr/image/read/index.html)。
 

@@ -1,4 +1,5 @@
-//! Native flat EXR channel decoding shared by materials, previews and HDR staging.
+//! Native flat EXR channel decoding shared by material processing and previews.
+//! EXR is an ordinary texture format; only Radiance `.hdr` is staged as an env map.
 //! Read the first flat part at its largest resolution. Prefer unprefixed RGB/Y,
 //! then a complete named channel layer; never combine unrelated channel layers.
 use std::path::Path;
@@ -79,8 +80,8 @@ pub(crate) fn read_pixels(path: &Path) -> Result<ExrPixels> {
 
 pub(crate) fn decode_material(path: &Path) -> Result<PlanarImage> {
     let mut pixels = read_pixels(path)?;
-    // Material processing has an explicit normalized 0..1 contract. Environment
-    // staging uses read_pixels directly to preserve HDR radiance above 1.
+    // Material processing has an explicit normalized 0..1 contract, so EXR
+    // values above 1 are clamped like any other texture source.
     for sample in pixels.planes.iter_mut().flatten() {
         *sample = sample.clamp(0.0, 1.0);
     }
@@ -137,7 +138,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn named_rgb_channels_ignore_auxiliary_channels_and_preserve_hdr_in_staging() {
+    fn named_rgb_channels_ignore_auxiliary_channels_and_clamp_like_a_texture() {
         let dir = temp_dir();
         let path = dir.join("studio.exr");
         write_channels(&path, &[
@@ -150,10 +151,7 @@ pub(crate) mod tests {
         assert_eq!(crate::probe_header(&path).unwrap().channels, 4);
         assert_eq!(read_pixels(&path).unwrap().planes[0], vec![4.0; 4]);
         assert_eq!(crate::decode_image(&path).unwrap().planes[0], vec![1.0; 4]);
-        let staged = crate::stage_passthrough(&path, &dir).unwrap();
-        let hdr = image::ImageReader::open(&staged).unwrap().decode().unwrap().to_rgb32f();
-        assert_eq!(hdr.get_pixel(0, 0)[0], 4.0);
-        assert!(crate::decode_image(&staged).is_ok(), "HDR preview must decode");
+        assert!(crate::stage_passthrough(&path, &dir).is_err(), "EXR is not an env map");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

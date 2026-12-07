@@ -40,3 +40,11 @@ Python 端（golden 比對、E2E harness）位於 `legacy/`，經
 可選 RC smoke：設定 `CE_RC_EXE` 指向你的 `rc.exe`，或將 CRYENGINE 5.7 LTS
 安裝於預設位置。
 
+`rc.exe` 搜尋順序（GUI 與 `converter locate-rc` 共用，第一個存在的檔案勝出）：
+設定的 RC Path → `CE_RC_EXE` → 登錄檔 `HKCU\Software\Crytek\Settings` 的
+`ENG_RootPath`（再查 HKLM）→ `%ProgramData%\Crytek\CRYENGINE\cryengine.json`
+登記的引擎（新版優先）→ Launcher `enginesDir` 底下每個版本（新版優先）→ 舊的
+`S:\` 預設路徑。引擎根目錄一律對應 `<root>\Tools\rc\rc.exe`；不會搜尋 `PATH`
+（那裡的 `rc.exe` 通常是 Windows SDK 的資源編譯器）。`converter locate-rc`
+會列出所有候選路徑。
+

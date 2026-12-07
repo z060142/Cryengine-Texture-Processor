@@ -54,6 +54,15 @@ enum Command {
         #[arg(long)]
         out_dir: PathBuf,
     },
+    /// Find CryEngine's rc.exe and print every place searched as JSON.
+    ///
+    /// Order: --rc, CE_RC_EXE, registry ENG_RootPath, cryengine.json,
+    /// the Launcher's enginesDir, the legacy S: default.
+    LocateRc {
+        /// A configured rc.exe to try first.
+        #[arg(long)]
+        rc: Option<PathBuf>,
+    },
     /// Validate a serialized RC import request and write a schema gate.
     Validate {
         /// RC import request JSON.
@@ -171,6 +180,17 @@ fn run(cli: Cli) -> Result<(), CliFailure> {
             })?;
             println!("{json}");
             Ok(())
+        }
+        Command::LocateRc { rc } => {
+            let location = converter::rc_locate::locate(rc.as_deref());
+            let json = serde_json::to_string_pretty(&location).map_err(|error| {
+                CliFailure::operational(format!("failed to serialize RC location: {error}"))
+            })?;
+            println!("{json}");
+            match location.path {
+                Some(_) => Ok(()),
+                None => Err(CliFailure::operational("no rc.exe found")),
+            }
         }
         Command::Validate { input, out } => {
             require_input_file(&input, "request input")?;

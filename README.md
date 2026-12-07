@@ -40,3 +40,11 @@ and runs via `uv run --project legacy`.
 Optional RC smoke: set `CE_RC_EXE` to your `rc.exe` path, or install CRYENGINE
 5.7 LTS at the default location.
 
+Finding `rc.exe` (GUI and `converter locate-rc`, first existing file wins):
+the configured RC Path, `CE_RC_EXE`, `ENG_RootPath` in
+`HKCU\Software\Crytek\Settings` (then HKLM), the engines in
+`%ProgramData%\Crytek\CRYENGINE\cryengine.json`, every version under the
+Launcher's `enginesDir`, then the legacy `S:\` default. Each engine root maps to
+`<root>\Tools\rc\rc.exe`; `PATH` is never searched (its `rc.exe` is usually the
+Windows SDK resource compiler). `converter locate-rc` prints every candidate.
+

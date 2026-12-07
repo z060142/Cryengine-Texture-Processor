@@ -6,6 +6,7 @@ pub mod index_assigner;
 pub mod manifest;
 pub mod model;
 pub mod mtl;
+pub mod rc_locate;
 pub mod rc_policy;
 pub mod report;
 pub mod request;

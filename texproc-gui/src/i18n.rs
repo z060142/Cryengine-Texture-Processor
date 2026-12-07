@@ -243,11 +243,8 @@ pub struct Strings {
     pub rc_invalid_using: &'static str,
     pub rc_not_configured_full: &'static str,
     pub rc_using: &'static str,
-    // rc broker path (optional)
-    pub broker_path_label: &'static str,
-    pub broker_invalid_using: &'static str,
-    pub broker_not_configured: &'static str,
-    pub broker_using: &'static str,
+    // built-in RC batch scheduling (replaces the external rc broker)
+    pub rc_batch_hint: &'static str,
     // model export action
     pub export_ce_model_btn: &'static str,
     pub export_ce_model_hover: &'static str,
@@ -514,10 +511,7 @@ pub const EN: Strings = Strings {
     rc_not_configured_full:
         "RC not configured — Export CE Model will keep intermediate files only.",
     rc_using: "Using {}: {}",
-    broker_path_label: "RC Broker Path (optional)",
-    broker_invalid_using: "Configured RC Broker Path is invalid — falling back to direct RC calls.",
-    broker_not_configured: "RC Broker not configured — using direct RC calls.",
-    broker_using: "Using RC Broker: {}",
+    rc_batch_hint: "RC conversions are batched automatically: a patched RC uses manifest mode, a stock RC uses file lists; anything a batch misses is retried one file at a time.",
     export_ce_model_btn: "Export CE Model",
     export_ce_model_hover: "Convert → RC → CGF for the selected model",
     export_all_btn: "Export All",
@@ -779,10 +773,7 @@ pub const ZH_CN: Strings = Strings {
     rc_invalid_using: "配置的 RC Path 无效。改用 {}：{}",
     rc_not_configured_full: "RC 未配置 — 导出 CE Model 将只保留中间文件。",
     rc_using: "使用 {}：{}",
-    broker_path_label: "RC Broker Path（选填）",
-    broker_invalid_using: "配置的 RC Broker Path 无效 — 将改用直接调用 RC。",
-    broker_not_configured: "RC Broker 未配置 — 将直接调用 RC。",
-    broker_using: "使用 RC Broker：{}",
+    rc_batch_hint: "RC 转换会自动批次处理：打过补丁的 RC 使用 manifest 模式，原版 RC 使用文件清单；批次未完成的文件会逐个重试。",
     export_ce_model_btn: "导出 CE Model",
     export_ce_model_hover: "对所选模型执行 Convert → RC → CGF",
     export_all_btn: "全部导出",

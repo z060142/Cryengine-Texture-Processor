@@ -339,6 +339,8 @@ magick <albedo> [-resize N>] \
   -depth 8 ...
 ```
 
+**Alpha 來源**：分組時若沒有獨立的 alpha 貼圖，而 color map（`diffuse` slot）的標頭帶 alpha 通道（灰階+alpha 或 RGBA），同一個檔案也會放進 `alpha` slot。這種情況取的是 color map 自己的 alpha 通道，不是它 RGB 的灰階；獨立 alpha 貼圖仍走灰階強度，且優先於 color map 的 alpha。
+
 **`diff_format`** 取值：`albedo`（預設，不套 AO）／ `diffuse_ao`（套 AO）。
 
 ⚠ **`DEF-09`（三種語意不同的 AO 混合並存）**：

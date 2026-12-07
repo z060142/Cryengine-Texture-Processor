@@ -1,9 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod broker;
 mod file_dialog;
 mod i18n;
 mod prefs;
+mod rc_batch;
 mod worker;
 
 use std::{
@@ -24,8 +24,7 @@ use eframe::egui::{
     Stroke, TextEdit, TextureHandle, ViewportBuilder,
 };
 use file_dialog::{
-    choose_file_open, choose_file_save, choose_files_multi, choose_folder,
-    choose_rc_broker_executable, choose_rc_executable,
+    choose_file_open, choose_file_save, choose_files_multi, choose_folder, choose_rc_executable,
 };
 use i18n::{fill, Language, Strings};
 use prefs::{embedded_texture_directory, AppPreferences};
@@ -43,7 +42,6 @@ use worker::{
 };
 
 const APP_TITLE: &str = "CryEngine Texture Processor";
-const DEFAULT_RC_EXE: &str = r"S:\Crytek\crytek\cryengine-57-lts\5.7.1\Tools\rc\rc.exe";
 const PHYSICALIZE_VALUES: [&str; 5] = ["no", "default", "obstruct", "no_collide", "proxy_only"];
 /// Legal `unit_size` values for the Conversion Settings Unit dropdown. The RC
 /// import schema (output_formats/rc_import_schema.py) accepts unit_size as a
@@ -571,18 +569,12 @@ impl WorkflowApp {
             .generate_dds
             .then(|| resolve_rc_path(&self.preferences.rc_path).path)
             .flatten();
-        let broker_exe = self
-            .preferences
-            .generate_dds
-            .then(|| resolve_broker_path(&self.preferences.broker_path).path)
-            .flatten();
         self.process = Some(ProcessState {
             job: worker::start_process(
                 scan,
                 self.settings,
                 output,
                 rc_exe,
-                broker_exe,
                 self.preferences.delete_tif_after_dds,
             ),
             completed: 0,
@@ -678,11 +670,9 @@ impl WorkflowApp {
         }
         let rc_resolution = resolve_rc_path(&self.preferences.rc_path);
         self.model.rc_missing_warning = rc_resolution.path.is_none();
-        let broker_exe = resolve_broker_path(&self.preferences.broker_path).path;
         self.model.export_receiver = Some(worker::start_model_export(
             job,
             rc_resolution.path,
-            broker_exe,
             output,
             self.preferences.delete_request_json,
         ));
@@ -721,11 +711,9 @@ impl WorkflowApp {
         let total = jobs.len();
         let rc_resolution = resolve_rc_path(&self.preferences.rc_path);
         self.model.rc_missing_warning = rc_resolution.path.is_none();
-        let broker_exe = resolve_broker_path(&self.preferences.broker_path).path;
         let job = worker::start_batch_export(
             jobs,
             rc_resolution.path,
-            broker_exe,
             output,
             self.preferences.delete_request_json,
         );
@@ -1115,12 +1103,15 @@ impl WorkflowApp {
                 let dds = complete.dds;
                 let written: usize = report.groups.iter().map(|group| group.written.len()).sum();
                 let dds_note = dds.as_ref().map_or_else(String::new, |dds| {
-                    let trajectory = dds
+                    let mut trajectory = dds
                         .n_trajectory
                         .iter()
                         .map(usize::to_string)
                         .collect::<Vec<_>>()
                         .join("→");
+                    if let Some(mode) = dds.batch_mode {
+                        trajectory = format!("{mode} batch, {trajectory}");
+                    }
                     fill(
                         strings.dds_status_note,
                         &[&dds.succeeded.to_string(), &dds.total.to_string(), &trajectory],
@@ -2663,7 +2654,7 @@ impl WorkflowApp {
             self.save_preferences();
         }
         self.rc_path_field(ui);
-        self.broker_path_field(ui);
+        ui.weak(self.t().rc_batch_hint);
     }
 
     fn model_export_action(&mut self, ui: &mut egui::Ui) {
@@ -2766,60 +2757,6 @@ impl WorkflowApp {
             ui.weak(fill(t.rc_using, &[resolution.source, &path.display().to_string()]));
         } else {
             ui.label(RichText::new(t.rc_not_configured_full).color(Color32::from_rgb(210, 70, 65)));
-        }
-    }
-
-    fn broker_path_field(&mut self, ui: &mut egui::Ui) {
-        let t = self.t();
-        ui.label(t.broker_path_label);
-        let resolution = resolve_broker_path(&self.preferences.broker_path);
-        let stroke = if resolution.configured_invalid {
-            Stroke::new(1.5, Color32::from_rgb(210, 70, 65))
-        } else {
-            ui.visuals().widgets.inactive.bg_stroke
-        };
-        let mut changed = false;
-        let mut browse = false;
-        ui.horizontal(|ui| {
-            egui::Frame::new()
-                .stroke(stroke)
-                .inner_margin(egui::Margin::same(2))
-                .show(ui, |ui| {
-                    changed = ui
-                        .add(
-                            TextEdit::singleline(&mut self.preferences.broker_path)
-                                .desired_width((ui.available_width() - 74.0).max(120.0))
-                                .hint_text(r"C:\CryEngine\Tools\rc\rc_broker.exe"),
-                        )
-                        .changed();
-                });
-            browse = ui.button(t.browse).clicked();
-        });
-        if browse {
-            match choose_rc_broker_executable(&self.preferences.broker_path) {
-                Ok(Some(path)) => {
-                    self.preferences.broker_path = path.to_string_lossy().into_owned();
-                    changed = true;
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    self.status = error;
-                }
-            }
-        }
-        if changed {
-            self.save_preferences();
-        }
-
-        let resolution = resolve_broker_path(&self.preferences.broker_path);
-        if resolution.configured_invalid {
-            ui.label(
-                RichText::new(t.broker_invalid_using).color(Color32::from_rgb(210, 70, 65)),
-            );
-        } else if let Some(path) = &resolution.path {
-            ui.weak(fill(t.broker_using, &[&path.display().to_string()]));
-        } else {
-            ui.weak(t.broker_not_configured);
         }
     }
 
@@ -3524,11 +3461,18 @@ fn optional_path(text: &str) -> Option<PathBuf> {
 
 fn source_type_for_path(document: Option<&ReviewDocument>, path: &Path) -> String {
     let key = path.to_string_lossy();
-    document
+    // A color map with an alpha channel sits in both `diffuse` and `alpha`;
+    // report its own type rather than the derived alpha slot.
+    let matches = document
         .into_iter()
         .flat_map(|document| &document.scan().groups)
         .flat_map(|group| group.slots.values().chain(group.unknown.iter()))
-        .find(|entry| entry.path.eq_ignore_ascii_case(&key))
+        .filter(|entry| entry.path.eq_ignore_ascii_case(&key))
+        .collect::<Vec<_>>();
+    matches
+        .iter()
+        .find(|entry| entry.source_type != "alpha")
+        .or(matches.first())
         .map_or_else(|| "unknown".to_owned(), |entry| entry.source_type.clone())
 }
 
@@ -3647,83 +3591,35 @@ struct RcPathResolution {
     configured_invalid: bool,
 }
 
+/// rc.exe search, shared with `converter locate-rc`: configured path,
+/// `CE_RC_EXE`, registry `ENG_RootPath`, `cryengine.json`, the Launcher's
+/// `enginesDir`, then the legacy default (see `converter::rc_locate`).
 fn resolve_rc_path(configured: &str) -> RcPathResolution {
-    let environment = std::env::var_os("CE_RC_EXE").map(PathBuf::from);
-    resolve_rc_path_candidates(
-        configured,
-        environment.as_deref(),
-        Path::new(DEFAULT_RC_EXE),
-    )
+    let configured = configured.trim();
+    let configured = (!configured.is_empty()).then(|| Path::new(configured));
+    RcPathResolution::from(converter::rc_locate::locate(configured))
 }
 
+impl From<converter::rc_locate::RcLocation> for RcPathResolution {
+    fn from(location: converter::rc_locate::RcLocation) -> Self {
+        Self {
+            path: location.path,
+            source: location.source,
+            configured_invalid: location.configured_invalid,
+        }
+    }
+}
+
+#[cfg(test)]
 fn resolve_rc_path_candidates(
     configured: &str,
     environment: Option<&Path>,
     default: &Path,
 ) -> RcPathResolution {
     let configured = configured.trim();
-    if !configured.is_empty() {
-        let path = PathBuf::from(configured);
-        if path.is_file() {
-            return RcPathResolution {
-                path: Some(path),
-                source: "RC Path",
-                configured_invalid: false,
-            };
-        }
-    }
-    let configured_invalid = !configured.is_empty();
-    if let Some(path) = environment {
-        if path.is_file() {
-            return RcPathResolution {
-                path: Some(path.to_owned()),
-                source: "CE_RC_EXE",
-                configured_invalid,
-            };
-        }
-    }
-    if default.is_file() {
-        return RcPathResolution {
-            path: Some(default.to_owned()),
-            source: "default RC",
-            configured_invalid,
-        };
-    }
-    RcPathResolution {
-        path: None,
-        source: "",
-        configured_invalid,
-    }
-}
-
-struct BrokerPathResolution {
-    path: Option<PathBuf>,
-    configured_invalid: bool,
-}
-
-/// The broker is an optional acceleration layer: an empty configuration is
-/// not an error, it just means direct RC calls are used. Only a non-empty
-/// path that fails to resolve to a file is flagged.
-fn resolve_broker_path(configured: &str) -> BrokerPathResolution {
-    let configured = configured.trim();
-    if configured.is_empty() {
-        return BrokerPathResolution {
-            path: None,
-            configured_invalid: false,
-        };
-    }
-    let path = PathBuf::from(configured);
-    if path.is_file() {
-        BrokerPathResolution {
-            path: Some(path),
-            configured_invalid: false,
-        }
-    } else {
-        BrokerPathResolution {
-            path: None,
-            configured_invalid: true,
-        }
-    }
+    let configured = (!configured.is_empty()).then(|| Path::new(configured));
+    let installed = [(converter::rc_locate::SOURCE_LEGACY, default.to_path_buf())];
+    RcPathResolution::from(converter::rc_locate::locate_among(configured, environment, &installed))
 }
 
 #[cfg(test)]

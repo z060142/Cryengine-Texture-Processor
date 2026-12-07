@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::broker::{BrokerBatchItem, BrokerSession};
+use crate::rc_batch::{self, ItemStatus, RcRequest, SchedulerConfig};
 use converter::{
     convert::ConvertOutputs,
     diagnostic::Diagnostic as ConverterDiagnostic,
@@ -179,6 +179,8 @@ pub struct DdsSummary {
     /// Target-concurrency trajectory of the adaptive RC pool: the initial value
     /// followed by every adjustment. Length 1 means the pool never adjusted.
     pub n_trajectory: Vec<usize>,
+    /// Built-in batch mode used for this pass (`None`: direct path only).
+    pub batch_mode: Option<&'static str>,
 }
 
 pub struct ProcessJob {
@@ -191,7 +193,6 @@ pub fn start_process(
     settings: TextureSettings,
     output_root: PathBuf,
     rc_exe: Option<PathBuf>,
-    broker_exe: Option<PathBuf>,
     delete_tif: bool,
 ) -> ProcessJob {
     let (sender, receiver) = mpsc::channel();
@@ -211,14 +212,20 @@ pub fn start_process(
                 });
             })
             .map_err(|error| error.to_string());
-        let broker = broker_session_for(rc_exe.as_deref(), broker_exe.as_deref());
         let complete = report.map(|report| {
             let dds = match &rc_exe {
                 Some(rc_exe) if !report.cancelled => {
                     let tifs = dds_jobs(&report);
+                    // Announce the DDS stage right away: a batch child reports
+                    // its first item only after RC has loaded and converted it,
+                    // and the UI should show the stage, not look stalled.
+                    let _ = sender.send(ProcessEvent::DdsProgress {
+                        completed: 0,
+                        total: tifs.len(),
+                        name: String::new(),
+                    });
                     Some(run_dds_pool(
                         rc_exe,
-                        broker.as_ref(),
                         &tifs,
                         &output_root,
                         delete_tif,
@@ -242,16 +249,6 @@ pub fn start_process(
         let _ = sender.send(ProcessEvent::Finished(complete));
     });
     ProcessJob { receiver, cancel }
-}
-
-/// Try to stand up a broker session for this job; `None` (broker not
-/// configured, or it failed to come up) means every RC call below falls back
-/// to a direct `rc.exe` spawn — the broker is a pure scheduling layer.
-fn broker_session_for(rc_exe: Option<&Path>, broker_exe: Option<&Path>) -> Option<BrokerSession> {
-    match (rc_exe, broker_exe) {
-        (Some(rc_exe), Some(broker_exe)) => BrokerSession::start(broker_exe, rc_exe),
-        _ => None,
-    }
 }
 
 /// Collect the RC → DDS jobs from a batch report — one per produced file. TIFFs
@@ -345,10 +342,14 @@ fn rc_max_from(raw: Option<&str>) -> usize {
 /// Cancel: on `cancel`, we stop launching new RC processes AND terminate every
 /// in-flight child (`Child::kill` → TerminateProcess on Windows), reaping each,
 /// so no orphan rc.exe survives a cancel.
-#[allow(clippy::too_many_arguments)]
+///
+/// Batched first: when `rc_batch::detect_mode` allows it, the built-in
+/// scheduler (ported from rc-broker) converts the jobs in a few long-lived
+/// `rc.exe` children — manifest mode on a patched RC, file-list mode on a stock
+/// RC. Whatever it leaves without a result goes through the direct pool below,
+/// so batching can only save time, never lose a conversion.
 fn run_dds_pool(
     rc_exe: &Path,
-    broker: Option<&BrokerSession>,
     jobs: &[PathBuf],
     output_root: &Path,
     delete_tif: bool,
@@ -356,14 +357,83 @@ fn run_dds_pool(
     mut on_progress: impl FnMut(usize, usize, &str),
     mut on_workers: impl FnMut(usize, usize),
 ) -> DdsSummary {
-    // The broker manages its own internal concurrency (batching into a few
-    // long-lived rc.exe children); our external adaptive N-worker pool below
-    // is only for the direct-spawn fallback path.
-    if let Some(broker) = broker {
-        on_workers(0, 0);
-        return run_dds_batch_via_broker(broker, rc_exe, jobs, output_root, delete_tif, cancel, &mut on_progress);
+    let total = jobs.len();
+    let Some(mode) = rc_batch::detect_mode(rc_exe).filter(|_| total > 0) else {
+        return run_dds_direct(rc_exe, jobs, output_root, delete_tif, cancel, on_progress, on_workers);
+    };
+
+    let mut succeeded = 0;
+    let mut failures = Vec::new();
+    let mut completed = 0;
+    let mut direct = Vec::new();
+    let mut requests = Vec::new();
+    let mut request_jobs = Vec::new();
+    for tif in jobs {
+        match RcRequest::dds(tif) {
+            Some(request) => {
+                requests.push(request);
+                request_jobs.push(tif.clone());
+            }
+            None => direct.push(tif.clone()),
+        }
     }
 
+    let config = SchedulerConfig::from_environment();
+    on_workers(0, config.workers);
+    let report = rc_batch::run(rc_exe, mode, &requests, &config, cancel, |index, status| {
+        let tif = &request_jobs[index];
+        let name = file_name_of(tif);
+        completed += 1;
+        match status {
+            ItemStatus::Succeeded => {
+                succeeded += 1;
+                if delete_tif {
+                    let _ = fs::remove_file(tif);
+                }
+            }
+            ItemStatus::Failed(error) => failures.push(format!("{name}: {error} ({} batch)", mode.label())),
+        }
+        on_progress(completed, total, &name);
+    });
+    let mut trajectory = vec![report.workers];
+    direct.extend(report.unfinished.iter().map(|&index| request_jobs[index].clone()));
+    if direct.is_empty() || cancel.load(Ordering::Relaxed) {
+        return DdsSummary { total, succeeded, failures, n_trajectory: trajectory, batch_mode: Some(mode.label()) };
+    }
+
+    // Leftovers (crashed or rejected batches, paths file lists cannot carry):
+    // the direct pool, with progress continuing from the batch count.
+    let base = completed;
+    let rest = run_dds_direct(
+        rc_exe,
+        &direct,
+        output_root,
+        delete_tif,
+        cancel,
+        |done, _, name| on_progress(base + done, total, name),
+        |from, to| on_workers(from, to),
+    );
+    trajectory.extend(rest.n_trajectory);
+    failures.extend(rest.failures);
+    DdsSummary {
+        total,
+        succeeded: succeeded + rest.succeeded,
+        failures,
+        n_trajectory: trajectory,
+        batch_mode: Some(mode.label()),
+    }
+}
+
+/// The direct path: one `rc.exe` per file in the adaptive pool described above.
+fn run_dds_direct(
+    rc_exe: &Path,
+    jobs: &[PathBuf],
+    output_root: &Path,
+    delete_tif: bool,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(usize, usize, &str),
+    mut on_workers: impl FnMut(usize, usize),
+) -> DdsSummary {
     let total = jobs.len();
     let mut succeeded = 0;
     let mut failures = Vec::new();
@@ -380,6 +450,7 @@ fn run_dds_pool(
             succeeded,
             failures,
             n_trajectory: trajectory,
+            batch_mode: None,
         };
     }
 
@@ -487,109 +558,7 @@ fn run_dds_pool(
         succeeded,
         failures,
         n_trajectory: trajectory,
-    }
-}
-
-/// DDS batch via the broker: submit every job in one synchronous batch call
-/// (the broker internally funnels these into a few long-lived rc.exe
-/// children), then sequentially direct-spawn anything it didn't accept
-/// (`handled == 0`, or the call itself was rejected). Per the accepted
-/// trade-off, a submitted batch is not cancellable mid-flight — `cancel` is
-/// only honored between fallback items.
-#[allow(clippy::too_many_arguments)]
-fn run_dds_batch_via_broker(
-    broker: &BrokerSession,
-    rc_exe: &Path,
-    jobs: &[PathBuf],
-    output_root: &Path,
-    delete_tif: bool,
-    cancel: &AtomicBool,
-    on_progress: &mut impl FnMut(usize, usize, &str),
-) -> DdsSummary {
-    let total = jobs.len();
-    let mut succeeded = 0usize;
-    let mut failures = Vec::new();
-    let mut completed = 0usize;
-
-    let mut valid: Vec<(usize, BrokerBatchItem)> = Vec::with_capacity(total);
-    for (index, tif) in jobs.iter().enumerate() {
-        match BrokerBatchItem::rc_dds(tif, output_root) {
-            Some(item) => valid.push((index, item)),
-            None => {
-                completed += 1;
-                let name = file_name_of(tif);
-                failures.push(format!("{name}: invalid path for RC broker"));
-                on_progress(completed, total, &name);
-            }
-        }
-    }
-
-    let mut fallback: Vec<PathBuf> = Vec::new();
-    if !valid.is_empty() {
-        let items: Vec<&BrokerBatchItem> = valid.iter().map(|(_, item)| item).collect();
-        match broker.invoke_batch_rc(&items) {
-            Some(results) if results.len() == valid.len() => {
-                for ((index, _), result) in valid.iter().zip(results.iter()) {
-                    let tif = &jobs[*index];
-                    let name = file_name_of(tif);
-                    if result.handled != 0 {
-                        completed += 1;
-                        let dds = tif.with_extension("dds");
-                        if result.exit_code == 0 && dds.is_file() {
-                            succeeded += 1;
-                            if delete_tif {
-                                let _ = fs::remove_file(tif);
-                            }
-                        } else {
-                            failures.push(format!(
-                                "{name}: RC exited with {}, DDS was not produced",
-                                result.exit_code
-                            ));
-                        }
-                        on_progress(completed, total, &name);
-                    } else {
-                        fallback.push(tif.clone());
-                    }
-                }
-            }
-            _ => {
-                // The batch call itself was rejected: every valid item needs the
-                // direct-spawn fallback below.
-                fallback.extend(valid.iter().map(|(index, _)| jobs[*index].clone()));
-            }
-        }
-    }
-
-    for tif in fallback {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        let name = file_name_of(&tif);
-        completed += 1;
-        match spawn_rc(rc_exe, &tif, output_root).and_then(|mut child| child.wait()) {
-            Ok(status) => {
-                let dds = tif.with_extension("dds");
-                if status.success() && dds.is_file() {
-                    succeeded += 1;
-                    if delete_tif {
-                        let _ = fs::remove_file(&tif);
-                    }
-                } else {
-                    let code = status.code().unwrap_or(-1);
-                    failures.push(format!("{name}: RC exited with {code}, DDS was not produced"));
-                }
-            }
-            Err(error) => failures.push(format!("{name}: failed to start RC: {error}")),
-        }
-        on_progress(completed, total, &name);
-    }
-
-    DdsSummary {
-        total,
-        succeeded,
-        failures,
-        // Broker-managed concurrency; there is no external N to trend.
-        n_trajectory: vec![0],
+        batch_mode: None,
     }
 }
 
@@ -841,18 +810,15 @@ pub enum RcExportOutcome {
 pub fn start_model_export(
     job: ModelJob,
     rc_exe: Option<PathBuf>,
-    broker_exe: Option<PathBuf>,
     output_dir: PathBuf,
     delete_request_json: bool,
 ) -> Receiver<ModelExportEvent> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         let cancel = AtomicBool::new(false);
-        let broker = broker_session_for(rc_exe.as_deref(), broker_exe.as_deref());
         let result = export_one_model(
             &job,
             rc_exe.as_deref(),
-            broker.as_ref(),
             &output_dir,
             delete_request_json,
             &cancel,
@@ -874,7 +840,6 @@ pub fn start_model_export(
 pub fn start_batch_export(
     jobs: Vec<ModelJob>,
     rc_exe: Option<PathBuf>,
-    broker_exe: Option<PathBuf>,
     output_dir: PathBuf,
     delete_request_json: bool,
 ) -> BatchExportJob {
@@ -883,9 +848,6 @@ pub fn start_batch_export(
     let worker_cancel = Arc::clone(&cancel);
     thread::spawn(move || {
         let total = jobs.len();
-        // One broker session for the whole batch — reused across every model
-        // rather than spawned per model.
-        let broker = broker_session_for(rc_exe.as_deref(), broker_exe.as_deref());
         for (position, job) in jobs.into_iter().enumerate() {
             if worker_cancel.load(Ordering::Relaxed) {
                 break;
@@ -896,7 +858,6 @@ pub fn start_batch_export(
             let result = export_one_model(
                 &job,
                 rc_exe.as_deref(),
-                broker.as_ref(),
                 &output_dir,
                 delete_request_json,
                 &worker_cancel,
@@ -954,7 +915,6 @@ fn summarize_model_report(report: &ModelExportReport) -> (bool, String) {
 fn export_one_model(
     job: &ModelJob,
     rc_exe: Option<&Path>,
-    broker: Option<&BrokerSession>,
     output_dir: &Path,
     delete_request_json: bool,
     cancel: &AtomicBool,
@@ -1000,7 +960,7 @@ fn export_one_model(
     let rc = match rc_exe {
         Some(rc_exe) if !cancel.load(Ordering::Relaxed) => {
             on_stage("Running Resource Compiler (CGF)…");
-            run_resource_compiler(rc_exe, broker, &job.input, &outputs, output_dir, cancel)
+            run_resource_compiler(rc_exe, &job.input, &outputs, output_dir, cancel)
         }
         _ => RcExportOutcome::NotConfigured,
     };
@@ -1023,7 +983,6 @@ fn export_one_model(
                 let tifs = dds_jobs(&report);
                 Some(run_dds_pool(
                     rc_exe,
-                    broker,
                     &tifs,
                     &assoc.output_dir,
                     assoc.delete_tif,
@@ -1054,7 +1013,6 @@ fn export_one_model(
 
 fn run_resource_compiler(
     rc_exe: &Path,
-    broker: Option<&BrokerSession>,
     input: &Path,
     outputs: &ConvertOutputs,
     output_dir: &Path,
@@ -1091,30 +1049,6 @@ fn run_resource_compiler(
             return_code: None,
         };
     };
-
-    // Broker first (not cancellable mid-call, per the accepted trade-off — a
-    // single CGF conversion is short); `None` (unavailable or the request was
-    // rejected) falls through to the direct spawn below unchanged.
-    if let Some(broker) = broker {
-        let options = format!(
-            "/overwriteextension=fbx /overwritesourcefile=\"{}\" /overwritefilename=\"{}\"",
-            input.display(),
-            cgf_name.to_string_lossy()
-        );
-        if let Some(exit_code) = broker.invoke_legacy_rc(&outputs.request, &options, output_dir, 1) {
-            return if exit_code == 0 && cgf.is_file() {
-                RcExportOutcome::Succeeded {
-                    cgf,
-                    return_code: exit_code,
-                }
-            } else {
-                RcExportOutcome::Failed {
-                    error: format!("RC (broker) exited with {exit_code}, CGF was not produced"),
-                    return_code: Some(exit_code),
-                }
-            };
-        }
-    }
 
     let mut command = Command::new(rc_exe);
     command
@@ -1184,8 +1118,63 @@ mod tests {
     use super::*;
     use texproc::batch::ProcessedGroup;
 
-    /// T-015 anchors 3 & 4: push a real `.hdr` (and an `.exr`) through the new
-    /// passthrough path with a real RC and `delete_tif=true`. Asserts RC produced
+    /// Wall-clock comparison on a real RC: the built-in batch scheduler versus
+    /// the direct one-process-per-file adaptive pool, same TIFFs, both must
+    /// convert everything. Ignored by default:
+    ///   set CE_RC_EXE=...\Tools\rc\rc.exe
+    ///   cargo test -p texproc-gui --release -- --ignored --nocapture batch_vs_direct
+    /// `TEXPROC_RC_TEST_COUNT` / `TEXPROC_RC_TEST_SIZE` change the corpus.
+    #[test]
+    #[ignore = "requires a real rc.exe in CE_RC_EXE"]
+    fn real_rc_batch_vs_direct_timing() {
+        let rc = PathBuf::from(std::env::var("CE_RC_EXE").expect("CE_RC_EXE"));
+        let count: usize = std::env::var("TEXPROC_RC_TEST_COUNT").ok().and_then(|v| v.parse().ok()).unwrap_or(48);
+        let size: u32 = std::env::var("TEXPROC_RC_TEST_SIZE").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
+        let make = |label: &str| {
+            let dir = std::env::temp_dir().join(format!("texproc-timing-{label}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let pixels = (size * size) as usize;
+            (0..count)
+                .map(|index| {
+                    let path = dir.join(format!("Tex{index:03}_diff.tif"));
+                    let planes = (0..3)
+                        .map(|channel| (0..pixels).map(|p| ((p * 7 + index * 31 + channel * 97) % 251) as f32 / 250.0).collect())
+                        .collect();
+                    texproc::write_tiff_lzw(&path, &texproc::PlanarImage::new(size, size, planes).unwrap()).unwrap();
+                    path
+                })
+                .collect::<Vec<_>>()
+        };
+        let time = |tifs: &[PathBuf], batched: bool| {
+            let output = tifs[0].parent().unwrap().to_path_buf();
+            let cancel = AtomicBool::new(false);
+            let start = Instant::now();
+            let summary = if batched {
+                run_dds_pool(&rc, tifs, &output, false, &cancel, |_, _, _| {}, |_, _| {})
+            } else {
+                run_dds_direct(&rc, tifs, &output, false, &cancel, |_, _, _| {}, |_, _| {})
+            };
+            let elapsed = start.elapsed();
+            assert_eq!(summary.succeeded, summary.total, "failures: {:?}", summary.failures);
+            fs::remove_dir_all(&output).ok();
+            (elapsed, summary)
+        };
+        let (direct, direct_summary) = time(&make("direct"), false);
+        let (batch, batch_summary) = time(&make("batch"), true);
+        eprintln!(
+            "{count} × {size}²: direct {:.1}s (N {:?}) | batch {:.1}s ({:?} mode, workers {:?}) | speed-up ×{:.2}",
+            direct.as_secs_f64(),
+            direct_summary.n_trajectory,
+            batch.as_secs_f64(),
+            batch_summary.batch_mode,
+            batch_summary.n_trajectory,
+            direct.as_secs_f64() / batch.as_secs_f64()
+        );
+    }
+
+    /// T-015 anchors 3 & 4: push a real `.hdr` through the passthrough path
+    /// (EXR is an ordinary texture and does not use it) with a real RC and `delete_tif=true`. Asserts RC produced
     /// a DDS from the staged `.hdr`, probes the DDS header for cubemap/HDR
     /// evidence, and asserts cleanup deleted the output-dir `.tif`/`.hdr` while
     /// the input-dir source files are untouched. Ignored by default (needs RC):
@@ -1236,7 +1225,6 @@ mod tests {
             TextureSettings::default(),
             output.clone(),
             Some(rc.clone()),
-            None, // broker_exe
             true, // delete_tif
         );
         let mut complete = None;
@@ -1435,7 +1423,7 @@ mod tests {
             conversion: ConversionOverrides::default(),
             associated: Some(associated),
         };
-        let receiver = start_model_export(job, Some(rc), None, model_out.clone(), false);
+        let receiver = start_model_export(job, Some(rc), model_out.clone(), false);
 
         let mut report = None;
         while let Ok(event) = receiver.recv() {
@@ -1685,7 +1673,7 @@ mod tests {
             }
             let start = Instant::now();
             let summary =
-                run_dds_pool(&rc, None, &tifs, &out, false, &cancel, |_, _, _| {}, |_, _| {});
+                run_dds_direct(&rc, &tifs, &out, false, &cancel, |_, _, _| {}, |_, _| {});
             (start.elapsed(), summary)
         };
 
@@ -1764,7 +1752,6 @@ mod tests {
         let handle = thread::spawn(move || {
             run_dds_pool(
                 &rc_clone,
-                None,
                 &tifs_clone,
                 &out_clone,
                 false,
@@ -1829,7 +1816,6 @@ mod tests {
             TextureSettings::default(),
             out.clone(),
             Some(rc),
-            None, // broker_exe
             false,
         );
         let mut complete = None;
@@ -1921,7 +1907,7 @@ mod tests {
             job("KB3D_ENC_PropAxe_A_grp.fbx", &propaxe),
             job("KB3D_ENC_BldgSmWindmill_A_grp.fbx", &kb3d),
         ];
-        let batch = start_batch_export(jobs, Some(rc.clone()), None, batch_dir.clone(), false);
+        let batch = start_batch_export(jobs, Some(rc.clone()), batch_dir.clone(), false);
         let mut ok_count = 0;
         while let Ok(event) = batch.receiver.recv() {
             match event {
@@ -1957,7 +1943,7 @@ mod tests {
 
         // Re-export car alone (single worker) with identical job parameters.
         let receiver =
-            start_model_export(job("car.fbx", &car), Some(rc), None, single_dir.clone(), false);
+            start_model_export(job("car.fbx", &car), Some(rc), single_dir.clone(), false);
         let mut single = None;
         while let Ok(event) = receiver.recv() {
             match event {

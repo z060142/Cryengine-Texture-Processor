@@ -12,8 +12,8 @@ use crate::{
 };
 
 const DEFAULT_SUFFIXES: &str = include_str!("../data/suffix_settings.json");
-// HDR and unclassified EXR environment maps use the passthrough path;
-// EXR files with material suffixes use the material pipeline.
+// Radiance HDR environment maps use the passthrough path; every other
+// extension, EXR included, goes through the normal texture pipeline.
 const SUPPORTED_EXTENSIONS: &[&str] =
     &["png", "jpg", "jpeg", "tif", "tiff", "exr", "hdr", "tga", "bmp", "webp"];
 const SOURCE_TYPES: &[&str] = &[
@@ -192,9 +192,8 @@ pub struct ScanResult {
 
 impl ScanResult {
     pub fn unknown_only_groups(&self) -> impl Iterator<Item = &ScanGroup> {
-        // Unclassified HDR/EXR environment maps are handled by the process
-        // stage, so a group that is only
-        // passthrough files must not trip the exit-3 grouping gate.
+        // Radiance HDR environment maps are handled by the process stage, so a
+        // group that is only passthrough files must not trip the exit-3 gate.
         self.groups.iter().filter(|group| {
             group.slots.is_empty()
                 && group
@@ -264,6 +263,9 @@ pub fn scan_inputs(inputs: &[PathBuf], suffixes: &SuffixTable) -> Result<ScanRes
         }
         group.slots.insert(entry.source_type.clone(), entry);
     }
+    for group in builders.values_mut() {
+        assign_color_alpha(group);
+    }
     let groups = builders.into_values().collect::<Vec<_>>();
     for group in &groups {
         diagnostics.extend(group.diagnostics.clone());
@@ -273,6 +275,29 @@ pub fn scan_inputs(inputs: &[PathBuf], suffixes: &SuffixTable) -> Result<ScanRes
         groups,
         diagnostics,
     })
+}
+
+/// True when a probed header carries an alpha channel (gray+alpha or RGBA).
+pub fn header_has_alpha(header: Option<&HeaderRecord>) -> bool {
+    header.is_some_and(|header| matches!(header.channels, 2 | 4))
+}
+
+/// A color map that carries its own alpha channel also fills the `alpha` slot,
+/// unless the group already has a dedicated alpha map. The alpha entry points
+/// at the same file; `batch::load_sources` reads its alpha plane, not its luma.
+fn assign_color_alpha(group: &mut ScanGroup) {
+    if group.slots.contains_key("alpha") {
+        return;
+    }
+    let Some(diffuse) = group.slots.get("diffuse") else {
+        return;
+    };
+    if !header_has_alpha(diffuse.header.as_ref()) {
+        return;
+    }
+    let mut alpha = diffuse.clone();
+    alpha.source_type = "alpha".to_owned();
+    group.slots.insert("alpha".to_owned(), alpha);
 }
 
 /// Parse a filename down to its group base name using suffix rules only —
@@ -343,18 +368,10 @@ fn classify_path(
         return unknown_entry(path, &filename, raw_stem, None);
     }
 
-    // Radiance remains an environment-map input. EXR material maps must use
-    // the same suffix classification and grouping as PNG/JPEG material maps.
+    // Radiance `.hdr` is the only environment-map input. EXR is an ordinary
+    // texture: same header probe, suffix classification and grouping as PNG.
     if extension == "hdr" {
         return unknown_entry(path, &filename, raw_stem, None);
-    }
-    if extension == "exr" {
-        let inferred = classify_name(path, &filename, raw_stem, suffixes, None, &mut Vec::new());
-        let candidate = peel_qualifiers(raw_stem, &suffixes.removable).0;
-        let ambiguous = ["a", "d"].iter().any(|suffix| strip_terminal(&candidate, suffix).is_some());
-        if inferred.source_type == "unknown" && !ambiguous {
-            return unknown_entry(path, &filename, raw_stem, None);
-        }
     }
 
     let header = match probe_header(path) {
@@ -614,7 +631,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exr_material_maps_join_their_material_and_environment_stays_passthrough() {
+    fn exr_material_maps_join_their_material_and_unclassified_exr_is_an_ordinary_unknown() {
         let dir = std::env::temp_dir().join(format!("texproc-exr-group-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         fs::create_dir_all(&dir).unwrap();
         for base in ["beige_wall_001", "industrial_wall_sconce", "industrial_wall_sconce_bulb", "modern_ceiling_lamp_01", "plywood", "wood_table"] {
@@ -624,14 +641,19 @@ mod tests {
                 image::DynamicImage::ImageRgb32F(pixels).save(dir.join(format!("{base}_{suffix}_4k.exr"))).unwrap();
             }
         }
-        fs::write(dir.join("studio_4k.exr"), b"environment bypasses material probe").unwrap();
+        // An EXR without a material suffix is no longer an environment map: it
+        // is probed like any texture and lands as an ordinary unknown entry.
+        let studio = image::Rgb32FImage::from_pixel(2, 2, image::Rgb([4.0, 0.5, 0.25]));
+        image::DynamicImage::ImageRgb32F(studio).save(dir.join("studio_4k.exr")).unwrap();
         let table = SuffixTable::default();
         let scan = scan_inputs(&[dir.clone()], &table).unwrap();
         assert_eq!(scan.groups.len(), 7);
         for group in &scan.groups {
-            if group.base_name == "studio_4k" {
+            // Classified like any texture, so the `_4k` qualifier is peeled off.
+            if group.base_name == "studio" {
                 assert!(group.slots.is_empty());
                 assert_eq!(group.unknown.len(), 1);
+                assert!(group.unknown[0].header.is_some(), "EXR must be header-probed");
             } else {
                 assert!(group.unknown.is_empty());
                 for kind in ["diffuse", "normal", "roughness", "metallic"] {
@@ -642,7 +664,36 @@ mod tests {
                 }
             }
         }
-        assert!(scan.diagnostics.is_empty(), "{:?}", scan.diagnostics);
+        // Same as an unsuffixed PNG: the only diagnostic is DEF-17 for studio_4k.exr.
+        assert_eq!(scan.diagnostics.len(), 1, "{:?}", scan.diagnostics);
+        assert_eq!(scan.diagnostics[0].code, "DEF-17");
+        assert!(scan.diagnostics[0].path.as_deref().is_some_and(|path| path.ends_with("studio_4k.exr")));
+        // Unlike `.hdr`, an unclassified EXR is not passthrough and blocks the gate.
+        let blocked = scan.unknown_only_groups().map(|group| group.base_name.as_str()).collect::<Vec<_>>();
+        assert_eq!(blocked, ["studio"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A color map with an alpha channel also fills the alpha slot; an RGB
+    /// color map does not, and a dedicated alpha map is never replaced.
+    #[test]
+    fn color_map_with_alpha_channel_fills_the_alpha_slot() {
+        let dir = std::env::temp_dir().join(format!("texproc-color-alpha-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&dir).unwrap();
+        image::RgbaImage::new(2, 2).save(dir.join("Leaf_diff.png")).unwrap();
+        image::RgbImage::new(2, 2).save(dir.join("Stone_diff.png")).unwrap();
+        image::RgbaImage::new(2, 2).save(dir.join("Fence_diff.png")).unwrap();
+        image::GrayImage::new(2, 2).save(dir.join("Fence_opacity.png")).unwrap();
+        let scan = scan_inputs(&[dir.clone()], &SuffixTable::default()).unwrap();
+        let group = |name: &str| scan.groups.iter().find(|group| group.base_name == name).unwrap();
+
+        let leaf = group("Leaf");
+        assert_eq!(leaf.slots["alpha"].path, leaf.slots["diffuse"].path);
+        assert_eq!(leaf.slots["alpha"].source_type, "alpha");
+        assert!(!group("Stone").slots.contains_key("alpha"));
+        let fence = group("Fence");
+        assert!(fence.slots["alpha"].filename.eq_ignore_ascii_case("Fence_opacity.png"), "{:?}", fence.slots["alpha"]);
+        assert!(scan.unknown_only_groups().next().is_none());
         fs::remove_dir_all(dir).unwrap();
     }
 

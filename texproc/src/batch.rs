@@ -149,9 +149,10 @@ pub fn process_scan_group(
     }
     let started = Instant::now();
 
-    // Unclassified `.hdr`/`.exr` environment maps skip the TIF pipeline and are staged into the
-    // output directory as Radiance `.hdr` for RC's cubemap-HDR path. They arrive
-    // as `unknown` entries (env maps carry no type suffix); branch on extension.
+    // Radiance `.hdr` environment maps skip the TIF pipeline and are copied into the
+    // output directory for RC's cubemap-HDR path. They arrive as `unknown`
+    // entries (env maps carry no type suffix); branch on extension. EXR is an
+    // ordinary texture: an unclassified EXR is skipped like an unassigned PNG.
     let mut written = Vec::new();
     let mut failures = Vec::new();
     for entry in &scan_group.unknown {
@@ -354,6 +355,19 @@ fn load_sources(
             failures.push(format!("{} ({source_type}): requires at least 3 channels, got {}", entry.path, image.channels()));
             continue;
         }
+        // The alpha slot filled from the color map (grouping::assign_color_alpha)
+        // must use that map's alpha plane; export_diff would otherwise take its luma.
+        let image = if source_type == "alpha" && is_color_map_alpha(slots, entry) {
+            match color_alpha_plane(image) {
+                Ok(image) => image,
+                Err(error) => {
+                    failures.push(format!("{} ({source_type}): {error}", entry.path));
+                    continue;
+                }
+            }
+        } else {
+            image
+        };
         let source = SourceImage::new(&entry.filename, image);
         loaded += 1;
         match source_type.as_str() {
@@ -377,6 +391,26 @@ fn load_sources(
         }
     }
     Ok((sources, loaded))
+}
+
+/// True when the alpha slot entry is the group's color map itself.
+fn is_color_map_alpha(slots: &BTreeMap<String, ScanEntry>, alpha: &ScanEntry) -> bool {
+    slots
+        .get("diffuse")
+        .is_some_and(|diffuse| diffuse.path.eq_ignore_ascii_case(&alpha.path))
+}
+
+/// Keep only the alpha plane of a gray+alpha or RGBA color map.
+fn color_alpha_plane(image: crate::PlanarImage) -> Result<crate::PlanarImage> {
+    if !matches!(image.channels(), 2 | 4) {
+        return Err(TexprocError::new(format!(
+            "color map has no alpha channel ({} channels)",
+            image.channels()
+        )));
+    }
+    let (width, height) = (image.width, image.height);
+    let alpha = image.planes.into_iter().last().expect("2 or 4 planes");
+    crate::PlanarImage::new(width, height, vec![alpha])
 }
 
 fn source_is_required(source_type: &str, settings: &TextureSettings) -> bool {
@@ -445,6 +479,35 @@ mod tests {
         assert!((ddna.planes[1][0] - 0.8).abs() < 1.0 / 255.0, "OpenGL green must be converted once");
         assert!((ddna.planes[3][0] - 0.75).abs() < 1.0 / 255.0, "scalar roughness must drive gloss alpha");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// An RGBA color map with no dedicated alpha map: the diff output's alpha
+    /// is the color map's alpha channel, not the luma of its RGB.
+    #[test]
+    fn color_map_alpha_channel_drives_diff_opacity() {
+        let root = std::env::temp_dir().join(format!("texproc-color-alpha-batch-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let input = root.join("in");
+        let output = root.join("out");
+        std::fs::create_dir_all(&input).unwrap();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 200, 200, 64])).save(input.join("Leaf_diff.png")).unwrap();
+        let scan = crate::scan_inputs(&[input], &crate::SuffixTable::default()).unwrap();
+        assert!(scan.groups[0].slots.contains_key("alpha"));
+        let report = process_scan_parallel(&scan, &TextureSettings::default(), &output, &AtomicBool::new(false), |_| {}).unwrap();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert!(report.groups[0].failures.is_empty(), "{:?}", report.groups[0].failures);
+        let diff = decode_image(output.join("Leaf_diff.tif")).unwrap();
+        assert_eq!(diff.channels(), 4);
+        assert!((diff.planes[3][0] - 64.0 / 255.0).abs() < 1.5 / 255.0, "alpha {}", diff.planes[3][0]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn color_alpha_plane_keeps_only_the_alpha_channel() {
+        let rgba = crate::PlanarImage::new(1, 1, vec![vec![0.9], vec![0.8], vec![0.7], vec![0.25]]).unwrap();
+        assert_eq!(color_alpha_plane(rgba).unwrap().planes, vec![vec![0.25]]);
+        let rgb = crate::PlanarImage::new(1, 1, vec![vec![0.9]; 3]).unwrap();
+        assert!(color_alpha_plane(rgb).is_err());
     }
 
     #[test]
@@ -624,12 +687,11 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// Anchor 2 (T-015): a mixed input directory — a real PNG texture group plus
-    /// one `.hdr` and one `.exr` env map — scans without tripping the exit-3 gate;
-    /// the PNG group yields TIFs while the hdr/exr each yield exactly one staged
-    /// `.hdr` in the output dir, and neither emits a fallback spec TIF.
+    /// Anchor 2 (T-015): a mixed input directory — a real PNG texture group, an
+    /// EXR texture group and one `.hdr` env map. Only the `.hdr` is staged; the
+    /// EXR textures go through the TIF pipeline like PNG and never become `.hdr`.
     #[test]
-    fn mixed_png_hdr_exr_dir_stages_hdr_and_keeps_tif_pipeline() {
+    fn mixed_png_hdr_exr_dir_stages_only_hdr_and_exr_uses_tif_pipeline() {
         use std::io::BufWriter;
 
         use image::codecs::{hdr::HdrEncoder, openexr::OpenExrEncoder};
@@ -665,22 +727,22 @@ mod tests {
         ))
         .encode(&vec![Rgb([2.0f32, 1.0, 0.5]); 4], 2, 2)
         .unwrap();
-        // One .exr env map.
+        // An EXR texture group (diffuse + normal) — ordinary textures, not env maps.
         let exr_bytes = [0.5f32, 1.0, 2.0]
             .iter()
             .cycle()
             .take(12)
             .flat_map(|s| s.to_ne_bytes())
             .collect::<Vec<_>>();
-        OpenExrEncoder::new(BufWriter::new(
-            std::fs::File::create(input.join("Env.exr")).unwrap(),
-        ))
-        .write_image(&exr_bytes, 2, 2, ExtendedColorType::Rgb32F)
-        .unwrap();
+        for name in ["Env_diff.exr", "Env_normal.exr"] {
+            OpenExrEncoder::new(BufWriter::new(std::fs::File::create(input.join(name)).unwrap()))
+                .write_image(&exr_bytes, 2, 2, ExtendedColorType::Rgb32F)
+                .unwrap();
+        }
 
         let suffixes = SuffixTable::embedded().unwrap();
         let scan = scan_inputs(&[input.clone()], &suffixes).unwrap();
-        // Exit-3 gate is clear: the hdr/exr passthrough groups do not block.
+        // Exit-3 gate is clear: the hdr passthrough group does not block.
         assert_eq!(scan.unknown_only_groups().count(), 0, "passthrough must not block");
 
         let cancel = AtomicBool::new(false);
@@ -697,9 +759,21 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let produced = names(&output);
-        // hdr and exr each produced exactly one staged .hdr.
+        // Only the .hdr is staged; EXR never becomes a staged .hdr.
         assert!(produced.contains(&"Sky.hdr".to_owned()), "Sky.hdr missing: {produced:?}");
-        assert!(produced.contains(&"Env.hdr".to_owned()), "Env.hdr missing: {produced:?}");
+        assert!(
+            !produced.iter().any(|n| n.starts_with("Env") && n.ends_with(".hdr")),
+            "EXR must not be staged as .hdr: {produced:?}"
+        );
+        // The EXR group emits TIFs exactly like PNG.
+        assert!(
+            produced.iter().any(|n| n.eq_ignore_ascii_case("Env_diff.tif")),
+            "Env_diff.tif missing: {produced:?}"
+        );
+        assert!(
+            produced.iter().any(|n| n.eq_ignore_ascii_case("Env_ddn.tif")),
+            "Env_ddn.tif missing: {produced:?}"
+        );
         // The PNG group still emits TIFs.
         assert!(
             produced.iter().any(|n| n.eq_ignore_ascii_case("Wall_diff.tif")),
@@ -710,13 +784,9 @@ mod tests {
             !produced.iter().any(|n| n.starts_with("Sky") && n.ends_with(".tif")),
             "env map must not emit a TIF: {produced:?}"
         );
-        assert!(
-            !produced.iter().any(|n| n.starts_with("Env") && n.ends_with(".tif")),
-            "env map must not emit a TIF: {produced:?}"
-        );
         // Source files are untouched (both hdr and exr still present).
         assert!(input.join("Sky.hdr").is_file());
-        assert!(input.join("Env.exr").is_file());
+        assert!(input.join("Env_diff.exr").is_file());
 
         std::fs::remove_dir_all(&root).ok();
     }
