@@ -619,7 +619,8 @@ fn file_has_alpha_channel(path: &Path) -> bool {
         .unwrap_or_default()
         .to_ascii_lowercase();
     match ext.as_str() {
-        "png" => read_prefix(path, 26).is_some_and(|bytes| png_has_alpha(&bytes)),
+        // Shared with texproc's grouping: colour types 4/6, or a tRNS chunk.
+        "png" => texproc::probe_header(path).is_ok_and(|header| matches!(header.channels, 2 | 4)),
         "tif" | "tiff" => tiff_has_alpha(path),
         "dds" => read_prefix(path, 148).is_some_and(|bytes| dds_has_alpha(&bytes)),
         _ => false,
@@ -658,15 +659,6 @@ fn read_u32(bytes: &[u8], little_endian: bool) -> u32 {
     } else {
         u32::from_be_bytes(value)
     }
-}
-
-/// PNG: IHDR colour type 4 (grey+alpha) or 6 (truecolour+alpha) carries alpha.
-fn png_has_alpha(bytes: &[u8]) -> bool {
-    const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
-    bytes.len() >= 26
-        && bytes[0..8] == SIGNATURE
-        && &bytes[12..16] == b"IHDR"
-        && matches!(bytes[25], 4 | 6)
 }
 
 /// TIFF: seek the first IFD and inspect SamplesPerPixel (277) / ExtraSamples
@@ -1078,19 +1070,39 @@ mod tests {
     }
 
     #[test]
-    fn png_alpha_probe_reads_ihdr_colour_type() {
-        let mut ihdr_alpha = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
-        ihdr_alpha.extend_from_slice(&[0, 0, 0, 13]); // IHDR length
-        ihdr_alpha.extend_from_slice(b"IHDR");
-        ihdr_alpha.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1]); // width/height
-        ihdr_alpha.push(8); // bit depth
-        ihdr_alpha.push(6); // colour type 6 = truecolour + alpha
-        assert!(png_has_alpha(&ihdr_alpha));
-
-        let mut opaque = ihdr_alpha.clone();
-        opaque[25] = 2; // colour type 2 = truecolour, no alpha
-        assert!(!png_has_alpha(&opaque));
-        assert!(!png_has_alpha(b"not a png"));
+    fn png_alpha_probe_reads_colour_type_and_trns() {
+        let root = temp_dir("png-alpha-probe");
+        let png = |colour_type: u8, trns: bool| {
+            let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+            bytes.extend_from_slice(&[0, 0, 0, 13]); // IHDR length
+            bytes.extend_from_slice(b"IHDR");
+            bytes.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1]); // width/height
+            bytes.extend_from_slice(&[8, colour_type, 0, 0, 0]);
+            bytes.extend_from_slice(&[0; 4]); // IHDR CRC (not checked)
+            if trns {
+                bytes.extend_from_slice(&[0, 0, 0, 1]);
+                bytes.extend_from_slice(b"tRNS");
+                bytes.extend_from_slice(&[0, 0, 0, 0, 0]);
+            }
+            bytes.extend_from_slice(&[0, 0, 0, 0]);
+            bytes.extend_from_slice(b"IDAT");
+            bytes
+        };
+        for (name, colour_type, trns, expected) in [
+            ("rgba.png", 6, false, true),
+            ("gray_alpha.png", 4, false, true),
+            ("rgb.png", 2, false, false),
+            ("rgb_trns.png", 2, true, true),
+            ("palette.png", 3, false, false),
+            ("palette_trns.png", 3, true, true),
+        ] {
+            let path = root.join(name);
+            fs::write(&path, png(colour_type, trns)).unwrap();
+            assert_eq!(file_has_alpha_channel(&path), expected, "{name}");
+        }
+        fs::write(root.join("bad.png"), b"not a png").unwrap();
+        assert!(!file_has_alpha_channel(&root.join("bad.png")));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

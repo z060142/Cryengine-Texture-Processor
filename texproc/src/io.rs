@@ -285,7 +285,7 @@ fn probe_webp<R: Read>(reader: &mut R) -> Result<HeaderInfo> {
     }
 }
 
-fn probe_png<R: Read>(reader: &mut R) -> Result<HeaderInfo> {
+fn probe_png<R: Read + Seek>(reader: &mut R) -> Result<HeaderInfo> {
     let mut header = [0_u8; 29];
     reader.read_exact(&mut header)?;
     if header[..8] != PNG_SIGNATURE || &header[12..16] != b"IHDR" {
@@ -310,7 +310,36 @@ fn probe_png<R: Read>(reader: &mut R) -> Result<HeaderInfo> {
             )))
         }
     };
+    // Gray, RGB and palette images can still be transparent through a tRNS
+    // chunk; the decoder expands them to gray+alpha / RGBA, so report that.
+    let channels = match (header[25], png_has_trns(reader)) {
+        (0, true) => 2,
+        (2 | 3, true) => 4,
+        _ => channels,
+    };
     validate_header(channels, bit_depth, width, height)
+}
+
+/// Walk the chunks after IHDR up to the first IDAT looking for tRNS. Only
+/// chunk headers are read; any read error just means "no tRNS".
+fn png_has_trns<R: Read + Seek>(reader: &mut R) -> bool {
+    // Skip the IHDR CRC; the reader sits right after the 13-byte IHDR data.
+    if reader.seek(SeekFrom::Current(4)).is_err() {
+        return false;
+    }
+    let mut chunk = [0_u8; 8];
+    while reader.read_exact(&mut chunk).is_ok() {
+        let length = u32::from_be_bytes(chunk[..4].try_into().expect("four-byte slice"));
+        match &chunk[4..8] {
+            b"tRNS" => return true,
+            b"IDAT" | b"IEND" => return false,
+            _ => {}
+        }
+        if reader.seek(SeekFrom::Current(i64::from(length) + 4)).is_err() {
+            return false;
+        }
+    }
+    false
 }
 
 fn probe_jpeg<R: Read + Seek>(reader: &mut R) -> Result<HeaderInfo> {
@@ -637,6 +666,32 @@ fn read_u32_le(reader: &mut impl Read) -> Result<u32> {
     Ok(u32::from_le_bytes(bytes))
 }
 
+/// Test helper: insert a tRNS chunk right after IHDR of an encoded PNG.
+#[cfg(test)]
+pub(crate) fn png_with_trns(png: &[u8], trns: &[u8]) -> Vec<u8> {
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffff_u32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+    let after_ihdr = 8 + 4 + 4 + 13 + 4;
+    let mut chunk = Vec::new();
+    chunk.extend_from_slice(&(trns.len() as u32).to_be_bytes());
+    let mut body = b"tRNS".to_vec();
+    body.extend_from_slice(trns);
+    chunk.extend_from_slice(&body);
+    chunk.extend_from_slice(&crc32(&body).to_be_bytes());
+    let mut out = png[..after_ihdr].to_vec();
+    out.extend_from_slice(&chunk);
+    out.extend_from_slice(&png[after_ihdr..]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -657,6 +712,26 @@ mod tests {
     use super::*;
 
     static NEXT_TEST_FILE: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn png_with_trns_color_key_reports_and_decodes_alpha() {
+        let mut rgb = image::RgbImage::from_pixel(2, 1, image::Rgb([10, 20, 30]));
+        rgb.put_pixel(0, 0, image::Rgb([255, 0, 255]));
+        let mut encoded = Vec::new();
+        rgb.write_to(&mut Cursor::new(&mut encoded), ImageFormat::Png).unwrap();
+        let plain = probe_reader(Cursor::new(&encoded), Some("png")).unwrap().0;
+        assert_eq!(plain.channels, 3);
+
+        // Magenta is the transparent colour key (16-bit R, G, B).
+        let keyed = png_with_trns(&encoded, &[0, 255, 0, 0, 0, 255]);
+        assert_eq!(probe_reader(Cursor::new(&keyed), Some("png")).unwrap().0.channels, 4);
+        let path = std::env::temp_dir().join(format!("texproc-trns-{}.png", std::process::id()));
+        fs::write(&path, &keyed).unwrap();
+        let decoded = decode_image(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(decoded.channels(), 4);
+        assert_eq!(decoded.planes[3], vec![0.0, 1.0]);
+    }
 
     struct TestFile(std::path::PathBuf);
 

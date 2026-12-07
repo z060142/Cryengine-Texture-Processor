@@ -357,7 +357,12 @@ fn load_sources(
         }
         // The alpha slot filled from the color map (grouping::assign_color_alpha)
         // must use that map's alpha plane; export_diff would otherwise take its luma.
-        let image = if source_type == "alpha" && is_color_map_alpha(slots, entry) {
+        // An explicit opacity map whose transparency lives in its alpha channel
+        // (e.g. a white cut-out PNG) uses that plane too; an opaque alpha keeps
+        // the luma of its colour channels.
+        let image = if source_type == "alpha"
+            && (is_color_map_alpha(slots, entry) || alpha_plane_is_transparent(&image))
+        {
             match color_alpha_plane(image) {
                 Ok(image) => image,
                 Err(error) => {
@@ -398,6 +403,12 @@ fn is_color_map_alpha(slots: &BTreeMap<String, ScanEntry>, alpha: &ScanEntry) ->
     slots
         .get("diffuse")
         .is_some_and(|diffuse| diffuse.path.eq_ignore_ascii_case(&alpha.path))
+}
+
+/// True when the image has an alpha channel with at least one non-opaque pixel.
+fn alpha_plane_is_transparent(image: &crate::PlanarImage) -> bool {
+    matches!(image.channels(), 2 | 4)
+        && image.planes.last().is_some_and(|alpha| alpha.iter().any(|&value| value < 254.5 / 255.0))
 }
 
 /// Keep only the alpha plane of a gray+alpha or RGBA color map.
@@ -500,6 +511,57 @@ mod tests {
         assert_eq!(diff.channels(), 4);
         assert!((diff.planes[3][0] - 64.0 / 255.0).abs() < 1.5 / 255.0, "alpha {}", diff.planes[3][0]);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn run_group(files: &[(&str, image::DynamicImage)]) -> (std::path::PathBuf, crate::PlanarImage) {
+        let root = std::env::temp_dir().join(format!("texproc-opacity-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let input = root.join("in");
+        std::fs::create_dir_all(&input).unwrap();
+        for (name, image) in files {
+            image.save(input.join(name)).unwrap();
+        }
+        let scan = crate::scan_inputs(&[input], &crate::SuffixTable::default()).unwrap();
+        let report = process_scan_parallel(&scan, &TextureSettings::default(), &root.join("out"), &AtomicBool::new(false), |_| {}).unwrap();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert!(report.groups[0].failures.is_empty(), "{:?}", report.groups[0].failures);
+        let diff = decode_image(root.join("out").join("Leaf_diff.tif")).unwrap();
+        (root, diff)
+    }
+
+    #[test]
+    fn opacity_map_with_transparency_in_its_alpha_uses_the_alpha_channel() {
+        // White RGB everywhere; the cut-out lives only in alpha (left pixel clear).
+        let mut mask = image::RgbaImage::from_pixel(2, 1, image::Rgba([255, 255, 255, 255]));
+        mask.put_pixel(0, 0, image::Rgba([255, 255, 255, 0]));
+        let color = image::RgbImage::from_pixel(2, 1, image::Rgb([120, 90, 60]));
+        let (root, diff) = run_group(&[("Leaf_diff.png", color.into()), ("Leaf_opacity.png", mask.into())]);
+        assert_eq!(diff.channels(), 4);
+        assert!(diff.planes[3][0] < 1.5 / 255.0, "clear pixel alpha {}", diff.planes[3][0]);
+        assert!(diff.planes[3][1] > 253.5 / 255.0, "solid pixel alpha {}", diff.planes[3][1]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn opaque_opacity_map_keeps_using_its_luminance() {
+        // Black/white mask in RGB with a fully opaque alpha channel.
+        let mut mask = image::RgbaImage::from_pixel(2, 1, image::Rgba([255, 255, 255, 255]));
+        mask.put_pixel(0, 0, image::Rgba([0, 0, 0, 255]));
+        let color = image::RgbImage::from_pixel(2, 1, image::Rgb([120, 90, 60]));
+        let (root, diff) = run_group(&[("Leaf_diff.png", color.into()), ("Leaf_opacity.png", mask.into())]);
+        assert!(diff.planes[3][0] < 1.5 / 255.0, "black pixel alpha {}", diff.planes[3][0]);
+        assert!(diff.planes[3][1] > 253.5 / 255.0, "white pixel alpha {}", diff.planes[3][1]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn opaque_alpha_detection_ignores_rounding() {
+        let opaque = crate::PlanarImage::new(1, 1, vec![vec![0.5], vec![0.999]]).unwrap();
+        assert!(!alpha_plane_is_transparent(&opaque));
+        let clear = crate::PlanarImage::new(1, 1, vec![vec![0.5], vec![0.5]]).unwrap();
+        assert!(alpha_plane_is_transparent(&clear));
+        let rgb = crate::PlanarImage::new(1, 1, vec![vec![0.5]; 3]).unwrap();
+        assert!(!alpha_plane_is_transparent(&rgb));
     }
 
     #[test]

@@ -339,7 +339,9 @@ magick <albedo> [-resize N>] \
   -depth 8 ...
 ```
 
-**Alpha 來源**：分組時若沒有獨立的 alpha 貼圖，而 color map（`diffuse` slot）的標頭帶 alpha 通道（灰階+alpha 或 RGBA），同一個檔案也會放進 `alpha` slot。這種情況取的是 color map 自己的 alpha 通道，不是它 RGB 的灰階；獨立 alpha 貼圖仍走灰階強度，且優先於 color map 的 alpha。
+**Alpha 來源**：分組時若沒有獨立的 alpha 貼圖，而 color map（`diffuse` slot）的標頭帶 alpha 通道（灰階+alpha 或 RGBA），同一個檔案也會放進 `alpha` slot。這種情況取的是 color map 自己的 alpha 通道，不是它 RGB 的灰階。獨立 alpha 貼圖優先於 color map 的 alpha：它若帶 alpha 通道且含任何非不透明像素（< 255），就取該 alpha 通道（例如 RGB 全白、鏤空只存在 alpha 的遮罩）；否則取 RGB 灰階強度。
+
+「帶 alpha 通道」以檔頭判斷：PNG 色彩型態 4／6，或灰階／RGB／調色盤 PNG 帶有 `tRNS` 透明區塊（解碼時展開為灰階+alpha／RGBA）。converter 寫 MTL 時判斷 Diffuse 是否加 `AlphaTest="0.5"` 也用同一個檔頭判斷。
 
 **`diff_format`** 取值：`albedo`（預設，不套 AO）／ `diffuse_ao`（套 AO）。
 
