@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     error::{Result, TexprocError},
     io::{probe_header, HeaderInfo},
+    routing::Routing,
 };
 
 const DEFAULT_SUFFIXES: &str = include_str!("../data/suffix_settings.json");
@@ -181,6 +182,9 @@ pub struct ScanGroup {
     pub slots: BTreeMap<String, ScanEntry>,
     pub unknown: Vec<ScanEntry>,
     pub diagnostics: Vec<Diagnostic>,
+    /// T-019 per-group patch overrides, laid over the settings' global ones.
+    #[serde(default, skip_serializing_if = "Routing::is_empty")]
+    pub routing: Routing,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -232,6 +236,7 @@ pub fn scan_inputs(inputs: &[PathBuf], suffixes: &SuffixTable) -> Result<ScanRes
             slots: BTreeMap::new(),
             unknown: Vec::new(),
             diagnostics: Vec::new(),
+            routing: Routing::default(),
         });
         group.diagnostics.extend(entry_diagnostics);
 

@@ -314,6 +314,7 @@ mod tests {
                     path: None,
                     group: Some("Stone".to_owned()),
                 }],
+                routing: Default::default(),
             }],
             diagnostics: Vec::new(),
         }
@@ -339,7 +340,7 @@ mod tests {
             unknown.base_name = base.clone();
             input.groups.push(ScanGroup {
                 key: base.to_lowercase(), base_name: base, slots: BTreeMap::new(),
-                unknown: vec![unknown], diagnostics: Vec::new(),
+                unknown: vec![unknown], diagnostics: Vec::new(), routing: Default::default(),
             });
             let mut document = ReviewDocument::from_scan(PathBuf::from("groups.json"), input.clone()).unwrap();
             let result = document.assign_unknown(1, 0, kind);

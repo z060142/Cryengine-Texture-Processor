@@ -174,6 +174,7 @@ pub fn process_scan_group(
     // env-map group must not emit a fallback spec TIF.
     let pipeline_work = !scan_group.slots.is_empty();
     if pipeline_work {
+        let settings = &*settings.for_group_routing(&scan_group.routing);
         let (sources, loaded) = load_sources(&scan_group.slots, settings, &mut failures)?;
         let mut group = TextureGroup {
             base_name: scan_group.base_name.clone(),
@@ -233,9 +234,11 @@ fn plan_waves(groups: &[ScanGroup], settings: &TextureSettings, budget: u64) -> 
 /// files of `width × height × channels × 4 bytes`, scaled by
 /// [`WORKING_SET_FACTOR`] to cover intermediates and outputs.
 fn estimate_group_bytes(group: &ScanGroup, settings: &TextureSettings) -> u64 {
+    let settings = settings.for_group_routing(&group.routing);
+    let routed = settings.routing.referenced_source_types();
     let mut bytes = 0_u64;
     for (source_type, entry) in &group.slots {
-        if !source_is_required(source_type, settings) {
+        if !source_is_required(source_type, &settings, &routed) {
             continue;
         }
         bytes = bytes.saturating_add(source_file_bytes(entry));
@@ -335,8 +338,9 @@ fn load_sources(
 ) -> Result<(SourceTextures, usize)> {
     let mut sources = SourceTextures::default();
     let mut loaded = 0;
+    let routed = settings.routing.referenced_source_types();
     for (source_type, entry) in slots {
-        if !source_is_required(source_type, settings) {
+        if !source_is_required(source_type, settings, &routed) {
             continue;
         }
         let decoded = catch_unwind(AssertUnwindSafe(|| decode_image(&entry.path)));
@@ -424,7 +428,16 @@ fn color_alpha_plane(image: crate::PlanarImage) -> Result<crate::PlanarImage> {
     crate::PlanarImage::new(width, height, vec![alpha])
 }
 
-fn source_is_required(source_type: &str, settings: &TextureSettings) -> bool {
+/// `routed` holds the source types the effective patch overrides read
+/// (`Routing::referenced_source_types`); those are always decoded.
+fn source_is_required(
+    source_type: &str,
+    settings: &TextureSettings,
+    routed: &std::collections::BTreeSet<&'static str>,
+) -> bool {
+    if routed.contains(source_type) {
+        return true;
+    }
     let types = settings.texture_types;
     match source_type {
         "diffuse" => {
@@ -611,6 +624,7 @@ mod tests {
                 .collect(),
             unknown: Vec::new(),
             diagnostics: Vec::new(),
+            routing: Default::default(),
         }
     }
 
@@ -631,6 +645,37 @@ mod tests {
             estimate_group_bytes(&group, &TextureSettings::default()),
             expected
         );
+    }
+
+    #[test]
+    fn t019_routed_sources_are_required_even_when_their_output_is_off() {
+        // Only SSS is output, but it is patched from ARM: ARM must be decoded.
+        let settings = TextureSettings {
+            texture_types: crate::TextureTypeSettings {
+                diff: false, spec: false, ddna: false, displ: false, emissive: false, sss: true,
+            },
+            ..TextureSettings::default()
+        };
+        let mut scan_group = group("sample", vec![("arm", entry("arm", 64, 64, 3))]);
+        assert_eq!(estimate_group_bytes(&scan_group, &settings), 0);
+        scan_group.routing = crate::Routing::from_string_map([("sss.rgb", "src.arm.g")]).unwrap();
+        assert_eq!(
+            estimate_group_bytes(&scan_group, &settings),
+            64 * 64 * 3 * FLOAT_BYTES * WORKING_SET_FACTOR
+        );
+        let routed = scan_group.routing.referenced_source_types();
+        assert!(source_is_required("arm", &settings, &routed));
+        assert!(!source_is_required("normal", &settings, &routed));
+    }
+
+    #[test]
+    fn t019_group_routing_round_trips_through_groups_json_and_is_omitted_when_empty() {
+        let mut scan_group = group("sample", vec![]);
+        assert!(!serde_json::to_string(&scan_group).unwrap().contains("routing"));
+        scan_group.routing = crate::Routing::from_string_map([("diff.a", "src.arm.b")]).unwrap();
+        let json = serde_json::to_string(&scan_group).unwrap();
+        assert!(json.contains(r#""routing":{"diff.a":"src.arm.b"}"#), "{json}");
+        assert_eq!(serde_json::from_str::<ScanGroup>(&json).unwrap(), scan_group);
     }
 
     #[test]
@@ -878,6 +923,7 @@ mod tests {
             slots: BTreeMap::new(),
             unknown: Vec::new(),
             diagnostics: Vec::new(),
+            routing: Default::default(),
         };
         let scan = ScanResult {
             version: 1,

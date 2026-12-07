@@ -1,0 +1,116 @@
+# T-019 — 輸出通道路由（patch）：converter 路由層 + GUI 節點視窗
+
+狀態：ACTIVE（2026-12-07 converter 層完成，GUI 節點視窗未開始）
+業主裁決（2026-12-07，經小黑板）：
+- 使用者可以自行指定每個輸出插槽的來源，例如 alpha 改吃 ARM 某通道、specular 兼做 SSS。
+- GUI 用**節點視窗**：在 group 上連點兩下開啟；**只接線，不做任何運算節點**。
+- 打開節點視窗時，**預設 patch 已經接好**，是真的線，可以直接拖走、重接、刪除。
+- 左欄要列出**中間層**（虛線框，排在原始檔下面）。
+- 節點**固定左右兩欄**，不能自由拖動。
+- 要做**預設集**，可以一次套用到多個 group。
+
+## 一、converter 層（texproc）
+
+### 1. 來源參照
+- 語法：`src.<slot>[.<ch>]`、`int.<slot>[.<ch>]`。`<ch>` 可以是 `r|g|b|a`，省略代表整張圖。
+- `src.*` 對應 `SourceTextures` 的欄位；`int.*` 對應 `IntermediateTextures` 的欄位。
+- **不開放 `out.*`**，這樣 output 之間沒有相依，不用排順序。
+- 載入設定時就驗證：slot 名稱錯、通道超出範圍都直接報錯。
+
+### 2. 目標插槽與預設 patch
+| 插槽 | 預設（照順序找，第一個存在的就用） |
+|---|---|
+| `diff.rgb` | `int.albedo`, `src.diffuse` |
+| `diff.a` | `src.alpha` |
+| `spec.rgb` | `int.reflection`, `src.specular` |
+| `ddna.rgb` | `int.normal`, `src.normal` |
+| `ddna.a` | `int.glossiness` |
+| `displ` | `int.height`, `src.displacement`, `src.height` |
+| `emissive.rgb` | `src.emissive` |
+| `sss.rgb` | `src.sss` |
+
+- 預設表就是現在 `output.rs` 各 `export_*` 裡寫死的 `.or_else` 鏈，**只是改寫成資料**。
+- 使用者覆寫的插槽只接一個來源，不是候選清單。另外可以設成 `none`（不輸出這個插槽）。
+- 覆寫的插槽找不到來源時，**不退回預設**：發一條 diagnostic，然後當作沒有來源。這樣使用者接錯線會被看到。
+- `generate_missing_*` 的 fallback 仍然排在路由解析之後。
+
+### 3. 通道數轉換（只做拷貝，不做運算）
+- 單通道接到 RGB 目標：複製到三個通道。
+- RGB 接到單通道目標（`*.a`、`displ`）：先 `gray()`。
+- **不碰轉換函數（transfer function）**。全 repo 的 transfer function 呼叫點仍然只有 INT-REFLECTION 和 OUT-DIFF AO 兩處。
+- ~~資料圖通道接到色彩插槽時發 diagnostic 警告~~（實作時修正：batch 的警告會進 `ProcessedGroup.failures`，刻意的 patch 每組都報一次會像錯誤。改由 GUI 節點視窗在接線時提示，converter 只對「找不到來源」發警告）。
+
+### 4. 後處理維持跟著目標走
+`sss_intensity`、`emissive_brightness`、displ 複製成 RGBA、`normal_flip_green`、AO multiply 都不動。`_ddna`/`_ddn` 改成看「`ddna.a` 有沒有解析到來源」。縮放規則照 T-017：主圖用 `resize_for_output`，副圖用 `resize_to` 對齊主圖。
+
+### 5. 設定與資料結構
+- `TextureSettings` 加 `routing: Routing`（全域覆寫）。因為多了這個欄位，`TextureSettings` 會失去 `Copy`，呼叫點要跟著改成 `Clone` 或傳參考。
+- 每個 group 自己的覆寫：`process_scan_group` 和 `process_scan_parallel` 要能接收逐 group 的 `Routing`，例如 `HashMap<group key, Routing>`。合併規則：預設 ← 全域 ← group。
+- `settings.rs`：`"routing": { "diff.a": "src.arm.b", "sss.rgb": "int.reflection" }`，可以讀寫來回。
+- `batch.rs` 的 `source_is_required`：路由引用到的來源一定要載入，不然像 `arm` 會被當成不需要而跳過。
+- 預設集存成獨立的 JSON 檔，格式跟 `routing` 物件一樣。
+
+### 6. CLI
+~~`--route <slot>=<ref>`~~（實作時修正：CLI 契約凍結，不加旗標）。CLI 改由兩個既有檔案帶入：settings JSON 的 `"routing"`（全域層），以及 groups JSON 每個 group 的 `"routing"`（group 層）。兩者都只有在非空時才寫出，所以沒有 patch 的檔案格式不變。
+
+## 二、GUI（texproc-gui）
+
+### 開啟
+在群組表的 group 名稱上連點兩下，開啟一個 `egui::Window`，標題是 group 名稱。
+
+### 版面（兩欄固定，不能拖動節點）
+- **左欄：來源。**
+  - 上半部是原始檔，每個檔一個節點，每個實際存在的通道一個接口，另外加一個整張圖的接口。
+  - 下半部是中間層節點（虛線框），只列這個 group 跑完 Stage 1 之後真的會有的項目。
+  - 中間層要知道哪些存在，就得先跑 Stage 1，或從來源推算。建議做法：從有哪些來源推算可能存在的中間層，不要為了開視窗去跑影像運算。
+- **右欄：目標。** 節點 `_diff`（RGB、A）、`_spec`、`_ddna`（RGB、A）、`_displ`、`_em`、`_sss`。
+- 接線用 painter 畫三次貝茲曲線，**不加新依賴**。
+
+### 互動
+- 打開時預設 patch 已經接好（一般線色）；使用者改過的線用黃色。
+- 從來源接口拖到目標接口就是接線。每個目標接口只收一條線，接新的會取代舊的；一個來源接口可以接多個目標。
+- 右鍵目標接口：「還原預設」、「不輸出」。
+- 預設來源在這個 group 裡不存在時，目標接口留空，旁邊用灰字寫「預設：sss（本組沒有）」。
+- 底部按鈕：**還原全部**／**存成預設集**／**套用預設集**（下拉選單）／**套用到其他選取的 group**／**確定**。
+
+### 群組表
+新增一欄「patch」：沒有改過顯示 `—`，改過顯示被覆寫的插槽數。滑鼠移上去列出每一條改過的線。
+
+### 狀態保存
+- group 的覆寫跟著 GUI 的工作階段走，因為 T-B03 規定分組是暫態。
+- 預設集存檔，路徑記在偏好設定裡。
+- 文字照 T-018 的規則放進 `i18n.rs`；`diffuse`、`alpha` 這類術語不翻。
+
+## 驗收（DoD）
+- **錨點：** 沒有任何覆寫時，T-011 錨點 1–7 和 T-017 錨點全綠，輸出跟現在逐 byte 相同。
+- **新測試：**
+  1. `diff.a = src.arm.b` → `_diff` 的 alpha 等於 ARM 的 B 通道。
+  2. `sss.rgb = int.reflection` → `_sss` 等於 `_spec` 乘上 `sss_intensity`。
+  3. 覆寫找不到來源時有 diagnostic，而且不會退回預設。
+  4. `ddna.a = none` → 輸出 `_ddn`。
+  5. 設定 JSON 可以讀寫來回。
+  6. 只被路由引用的來源有被載入。
+- **GUI 手動劇本：** 連點兩下開啟 → 看到預設 patch → 把 `arm.B` 接到 `_diff A`、把 `reflection` 接到 `_sss` → 確定 → 群組表顯示 2 → 處理 → 用預覽確認輸出。
+- `run_gates.ps1 -SkipRC` 全綠；clippy、fmt 通過。
+
+## 明確不做
+- 運算節點（invert、multiply、levels 等）。
+- `out.*` 參照。
+- 自由拖動的節點佈局。
+- 輸入端重新指定通道（Stage 1 之前的 remap，例如自訂 ARM 排列）。這件事另外開票。
+
+## 執行結果：converter 層（2026-12-07）
+
+- 新模組 `texproc/src/routing.rs`：`TargetSlot` / `SourceSlot` / `IntermediateSlot` / `Channel` / `ChannelRef` / `Route` / `Routing`、預設鏈、`resolve()`。
+- `output.rs`：六個 exporter 改走 `resolve()`；`Stage2Report.warnings`；`TextureSettings.routing`（失去 `Copy`）與 `for_group_routing()`。
+- `grouping.rs`：`ScanGroup.routing`（serde default，空時不寫出）。
+- `batch.rs`：每組用合併後的 routing；`source_is_required` 會把 routing 引用到的來源（含中間層的依賴）一併載入，記憶體估算也一樣。
+- `settings.rs`：讀寫 `"routing"`，空時不寫出。
+- `none` 的語意：主插槽（diff/spec/ddna/displ/emissive/sss）= 不輸出、不走 fallback；alpha 插槽 = 沒有 alpha（`ddna.a = none` 輸出 `_ddn`）。
+
+### 驗證
+- `cargo test -p texproc --lib`：98/98（含新測試 14 個：routing 5、output 6、settings 1、batch 2）。
+- 沒有 patch 時與預設逐 byte 相同：`t019_empty_routing_is_identical_to_default_settings`，加上原有的 T-011/T-017 錨點單元測試全綠。
+- **錨點 7（4K fixture 對照）本機自動略過**：fixture／uv／ImageMagick 不在本機，`t011_fixture_comparison` 顯示 passed 但實際上 return 了。需要在有 fixture 的機器上重跑。
+- `converter` 的 `cli_contract` 有 2 個失敗（`output_io_failure_exits_one`、`missing_preserve_mtl_reference_exits_two`）：`fixtures/car/car.fbx` 等檔案不在本機，跟本票無關。
+- clippy `-D warnings` 與 `cargo fmt --check` 在本票之前就不乾淨（`grouping.rs`、`io.rs`、`converter` 等）。本票新增或修改的程式碼沒有新的 clippy 問題，`routing.rs` 已 rustfmt。

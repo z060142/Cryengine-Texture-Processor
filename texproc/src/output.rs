@@ -17,6 +17,7 @@ use crate::{
     },
     pipeline::{ArmOrder, IntermediateSettings, MetalGate, TextureGroup},
     planar::PlanarImage,
+    routing::{resolve, Resolved, Routing, TargetSlot},
 };
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -56,7 +57,7 @@ impl Default for TextureTypeSettings {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TextureSettings {
     pub output_resolution: OutputResolution,
     pub diff_format: DiffFormat,
@@ -79,6 +80,8 @@ pub struct TextureSettings {
     pub sss_contrast: f32,
     pub dither: bool,
     pub texture_types: TextureTypeSettings,
+    /// T-019 global patch overrides; per-group overrides are laid on top.
+    pub routing: Routing,
 }
 
 impl Default for TextureSettings {
@@ -105,11 +108,25 @@ impl Default for TextureSettings {
             sss_contrast: 0.8,
             dither: false,
             texture_types: TextureTypeSettings::default(),
+            routing: Routing::default(),
         }
     }
 }
 
 impl TextureSettings {
+    /// These settings with a group's own patch overrides laid over the global
+    /// ones. Borrows when the group has none.
+    pub fn for_group_routing(&self, group_routing: &Routing) -> std::borrow::Cow<'_, Self> {
+        if group_routing.is_empty() {
+            std::borrow::Cow::Borrowed(self)
+        } else {
+            std::borrow::Cow::Owned(Self {
+                routing: self.routing.overlaid(group_routing),
+                ..self.clone()
+            })
+        }
+    }
+
     pub fn intermediate_settings(&self) -> IntermediateSettings {
         IntermediateSettings {
             process_metallic: self.process_metallic,
@@ -171,7 +188,11 @@ pub enum Stage2Step {
 pub struct Stage2Report {
     pub trace: Vec<Stage2Step>,
     pub produced: Vec<String>,
+    /// T-019: patch overrides whose source was absent.
+    pub warnings: Vec<String>,
 }
+
+type Exporter = fn(&TextureGroup, &TextureSettings, &mut Vec<String>) -> Result<Option<OutputImage>>;
 
 pub fn process_stage2(
     group: &mut TextureGroup,
@@ -180,30 +201,20 @@ pub fn process_stage2(
     validate_settings(settings)?;
     let mut output = OutputTextures::default();
     let mut report = Stage2Report::default();
-
-    if settings.texture_types.diff {
-        report.trace.push(Stage2Step::Diff);
-        output.diff = export_diff(group, settings)?;
-    }
-    if settings.texture_types.spec {
-        report.trace.push(Stage2Step::Spec);
-        output.spec = export_spec(group, settings)?;
-    }
-    if settings.texture_types.ddna {
-        report.trace.push(Stage2Step::Ddna);
-        output.ddna = export_ddna(group, settings)?;
-    }
-    if settings.texture_types.displ {
-        report.trace.push(Stage2Step::Displ);
-        output.displ = export_displ(group, settings)?;
-    }
-    if settings.texture_types.emissive {
-        report.trace.push(Stage2Step::Emissive);
-        output.emissive = export_emissive(group, settings)?;
-    }
-    if settings.texture_types.sss {
-        report.trace.push(Stage2Step::Sss);
-        output.sss = export_sss(group, settings)?;
+    let types = settings.texture_types;
+    let steps: [(bool, Stage2Step, Exporter, &mut Option<OutputImage>); 6] = [
+        (types.diff, Stage2Step::Diff, export_diff, &mut output.diff),
+        (types.spec, Stage2Step::Spec, export_spec, &mut output.spec),
+        (types.ddna, Stage2Step::Ddna, export_ddna, &mut output.ddna),
+        (types.displ, Stage2Step::Displ, export_displ, &mut output.displ),
+        (types.emissive, Stage2Step::Emissive, export_emissive, &mut output.emissive),
+        (types.sss, Stage2Step::Sss, export_sss, &mut output.sss),
+    ];
+    for (enabled, step, export, slot) in steps {
+        if enabled {
+            report.trace.push(step);
+            *slot = export(group, settings, &mut report.warnings)?;
+        }
     }
 
     report.produced = output.iter().map(|item| item.filename.clone()).collect();
@@ -254,7 +265,6 @@ pub(crate) fn process_and_write_stage2_resilient(
     fs::create_dir_all(directory)?;
     let mut written = Vec::new();
     let types = settings.texture_types;
-    type Exporter = fn(&TextureGroup, &TextureSettings) -> Result<Option<OutputImage>>;
     let outputs: [(bool, &str, Exporter); 6] = [
         (types.diff, "diff", export_diff), (types.spec, "spec", export_spec),
         (types.ddna, "ddna", export_ddna), (types.displ, "displ", export_displ),
@@ -262,9 +272,11 @@ pub(crate) fn process_and_write_stage2_resilient(
     ];
     for (enabled, slot, export) in outputs {
         if !enabled { continue; }
+        let mut warnings = Vec::new();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            write_optional(directory, export(group, settings)?, &mut written)
+            write_optional(directory, export(group, settings, &mut warnings)?, &mut written)
         }));
+        failures.extend(warnings.into_iter().map(|warning| format!("output {slot}: {warning}")));
         match result {
             Ok(Ok(())) => {},
             Ok(Err(error)) => failures.push(format!("output {slot}: {error}")),
@@ -306,17 +318,17 @@ fn validate_settings(settings: &TextureSettings) -> Result<()> {
     Ok(())
 }
 
-fn export_diff(group: &TextureGroup, settings: &TextureSettings) -> Result<Option<OutputImage>> {
-    let base = group
-        .intermediate
-        .albedo
-        .as_ref()
-        .or_else(|| source_image(group, SourceSlot::Diffuse));
-    let Some(base) = base else {
+fn export_diff(
+    group: &TextureGroup,
+    settings: &TextureSettings,
+    warnings: &mut Vec<String>,
+) -> Result<Option<OutputImage>> {
+    let routing = &settings.routing;
+    let Some(base) = resolve(group, routing, TargetSlot::DiffRgb, warnings).image() else {
         return Ok(None);
     };
 
-    let mut image = resize_for_output(base, settings.output_resolution)?;
+    let mut image = resize_for_output(&base, settings.output_resolution)?;
     if settings.diff_format == DiffFormat::DiffuseAo {
         let ao = group
             .intermediate
@@ -329,23 +341,26 @@ fn export_diff(group: &TextureGroup, settings: &TextureSettings) -> Result<Optio
             image = multiply_ao_linear(&image, &ao)?;
         }
     }
-    if let Some(alpha) = source_image(group, SourceSlot::Alpha) {
-        let alpha = resize_to(&gray(alpha), image.width, image.height)?;
+    if let Some(alpha) = resolve(group, routing, TargetSlot::DiffA, warnings).image() {
+        let alpha = resize_to(&gray(&alpha), image.width, image.height)?;
         image = copy_opacity(&image, &alpha)?;
     }
 
     Ok(Some(named_output(&group.base_name, "diff", false, image)?))
 }
 
-fn export_spec(group: &TextureGroup, settings: &TextureSettings) -> Result<Option<OutputImage>> {
-    if let Some(source) = group
-        .intermediate
-        .reflection
-        .as_ref()
-        .or_else(|| source_image(group, SourceSlot::Specular))
-    {
-        let image = resize_for_output(source, settings.output_resolution)?;
-        return Ok(Some(named_output(&group.base_name, "spec", false, image)?));
+fn export_spec(
+    group: &TextureGroup,
+    settings: &TextureSettings,
+    warnings: &mut Vec<String>,
+) -> Result<Option<OutputImage>> {
+    match resolve(group, &settings.routing, TargetSlot::SpecRgb, warnings) {
+        Resolved::Image(source) => {
+            let image = resize_for_output(&source, settings.output_resolution)?;
+            return Ok(Some(named_output(&group.base_name, "spec", false, image)?));
+        }
+        Resolved::Disabled => return Ok(None),
+        Resolved::Missing => {}
     }
     if !settings.generate_missing_spec {
         return Ok(None);
@@ -357,25 +372,26 @@ fn export_spec(group: &TextureGroup, settings: &TextureSettings) -> Result<Optio
     Ok(Some(named_output(&group.base_name, "spec", false, image)?))
 }
 
-fn export_ddna(group: &TextureGroup, settings: &TextureSettings) -> Result<Option<OutputImage>> {
-    let normal = group
-        .intermediate
-        .normal
-        .as_ref()
-        .or_else(|| source_image(group, SourceSlot::Normal));
-    let Some(normal) = normal else {
+fn export_ddna(
+    group: &TextureGroup,
+    settings: &TextureSettings,
+    warnings: &mut Vec<String>,
+) -> Result<Option<OutputImage>> {
+    let routing = &settings.routing;
+    let Some(normal) = resolve(group, routing, TargetSlot::DdnaRgb, warnings).image() else {
         return Ok(None);
     };
 
-    let mut image = to_rgb(&resize_for_output(normal, settings.output_resolution)?)?;
+    let mut image = to_rgb(&resize_for_output(&normal, settings.output_resolution)?)?;
     if settings.normal_flip_green {
         image = flip_green(&image)?;
     }
 
-    let has_gloss = group.intermediate.glossiness.is_some();
-    if let Some(glossiness) = &group.intermediate.glossiness {
+    let glossiness = resolve(group, routing, TargetSlot::DdnaA, warnings).image();
+    let has_gloss = glossiness.is_some();
+    if let Some(glossiness) = glossiness {
         // Secondary source: force-fit onto the normal's working grid (T-017).
-        let glossiness = resize_to(&gray(glossiness), image.width, image.height)?;
+        let glossiness = resize_to(&gray(&glossiness), image.width, image.height)?;
         image = copy_opacity(&image, &glossiness)?;
     }
 
@@ -387,18 +403,16 @@ fn export_ddna(group: &TextureGroup, settings: &TextureSettings) -> Result<Optio
     )?))
 }
 
-fn export_displ(group: &TextureGroup, settings: &TextureSettings) -> Result<Option<OutputImage>> {
-    let height = group
-        .intermediate
-        .height
-        .as_ref()
-        .or_else(|| source_image(group, SourceSlot::Displacement))
-        .or_else(|| source_image(group, SourceSlot::Height));
-    let Some(height) = height else {
+fn export_displ(
+    group: &TextureGroup,
+    settings: &TextureSettings,
+    warnings: &mut Vec<String>,
+) -> Result<Option<OutputImage>> {
+    let Some(height) = resolve(group, &settings.routing, TargetSlot::Displ, warnings).image() else {
         return Ok(None);
     };
 
-    let mut image = resize_for_output(height, settings.output_resolution)?;
+    let mut image = resize_for_output(&height, settings.output_resolution)?;
     if settings.normalize_height {
         image = auto_level(&image);
     }
@@ -415,10 +429,14 @@ fn export_displ(group: &TextureGroup, settings: &TextureSettings) -> Result<Opti
 fn export_emissive(
     group: &TextureGroup,
     settings: &TextureSettings,
+    warnings: &mut Vec<String>,
 ) -> Result<Option<OutputImage>> {
-    let image = if let Some(source) = source_image(group, SourceSlot::Emissive) {
-        let source = resize_for_output(source, settings.output_resolution)?;
+    let resolved = resolve(group, &settings.routing, TargetSlot::EmissiveRgb, warnings);
+    let image = if let Resolved::Image(source) = resolved {
+        let source = resize_for_output(&source, settings.output_resolution)?;
         eval_mul(&source, settings.emissive_brightness.clamp(0.1, 5.0))?
+    } else if matches!(resolved, Resolved::Disabled) {
+        return Ok(None);
     } else if settings.generate_missing_emissive {
         let (width, height) = fallback_dimensions(group);
         let fallback = flat_rgb(width, height, [0.0; 3])?;
@@ -435,10 +453,17 @@ fn export_emissive(
     )?))
 }
 
-fn export_sss(group: &TextureGroup, settings: &TextureSettings) -> Result<Option<OutputImage>> {
-    let image = if let Some(source) = source_image(group, SourceSlot::Sss) {
-        let source = resize_for_output(source, settings.output_resolution)?;
+fn export_sss(
+    group: &TextureGroup,
+    settings: &TextureSettings,
+    warnings: &mut Vec<String>,
+) -> Result<Option<OutputImage>> {
+    let resolved = resolve(group, &settings.routing, TargetSlot::SssRgb, warnings);
+    let image = if let Resolved::Image(source) = resolved {
+        let source = resize_for_output(&source, settings.output_resolution)?;
         eval_mul(&source, settings.sss_intensity.clamp(0.1, 3.0))?
+    } else if matches!(resolved, Resolved::Disabled) {
+        return Ok(None);
     } else if settings.generate_sss_from_diffuse {
         let source = group
             .intermediate
@@ -563,30 +588,18 @@ fn named_output(
     })
 }
 
+/// Fixed (non-routable) source lookups: the AO multiply input and the
+/// fallback/size reference. Patchable slots go through `routing::resolve`.
 #[derive(Clone, Copy)]
 enum SourceSlot {
     Diffuse,
-    Normal,
-    Specular,
-    Displacement,
-    Height,
     Ao,
-    Alpha,
-    Emissive,
-    Sss,
 }
 
 fn source_image(group: &TextureGroup, slot: SourceSlot) -> Option<&PlanarImage> {
     match slot {
         SourceSlot::Diffuse => group.sources.diffuse.as_ref(),
-        SourceSlot::Normal => group.sources.normal.as_ref(),
-        SourceSlot::Specular => group.sources.specular.as_ref(),
-        SourceSlot::Displacement => group.sources.displacement.as_ref(),
-        SourceSlot::Height => group.sources.height.as_ref(),
         SourceSlot::Ao => group.sources.ao.as_ref(),
-        SourceSlot::Alpha => group.sources.alpha.as_ref(),
-        SourceSlot::Emissive => group.sources.emissive.as_ref(),
-        SourceSlot::Sss => group.sources.sss.as_ref(),
     }
     .map(|source| &source.image)
 }
@@ -944,7 +957,7 @@ mod tests {
         };
         let high = TextureSettings {
             sss_contrast: 1.5,
-            ..low
+            ..low.clone()
         };
         process_both(&mut low_contrast, &low);
         process_both(&mut high_contrast, &high);
@@ -989,5 +1002,91 @@ mod tests {
             ]
         );
         assert_eq!(without_dither.output, with_dither.output);
+    }
+
+    fn routed(entries: &[(&str, &str)]) -> TextureSettings {
+        TextureSettings {
+            process_metallic: false,
+            routing: Routing::from_string_map(entries.iter().copied()).unwrap(),
+            ..TextureSettings::default()
+        }
+    }
+
+    fn arm_group() -> TextureGroup {
+        group(SourceTextures {
+            diffuse: Some(source("t_diffuse.png", rgb(vec![0.8, 0.6], vec![0.4, 0.3], vec![0.2, 0.1]))),
+            arm: Some(source("t_arm.png", rgb(vec![1.0, 0.9], vec![0.5, 0.4], vec![0.25, 0.75]))),
+            specular: Some(source("t_specular.png", rgb(vec![0.3, 0.2], vec![0.3, 0.2], vec![0.3, 0.2]))),
+            ..SourceTextures::default()
+        })
+    }
+
+    #[test]
+    fn t019_empty_routing_is_identical_to_default_settings() {
+        let mut plain = mixed_group();
+        let mut routed_group = mixed_group();
+        process_both(&mut plain, &TextureSettings::default());
+        process_both(&mut routed_group, &TextureSettings { routing: Routing::default(), ..TextureSettings::default() });
+        assert_eq!(plain.output, routed_group.output);
+    }
+
+    #[test]
+    fn t019_diff_alpha_from_arm_blue_channel() {
+        let mut sample = arm_group();
+        process_both(&mut sample, &routed(&[("diff.a", "src.arm.b")]));
+        let diff = sample.output.diff.unwrap().image;
+        assert_eq!(diff.channels(), 4);
+        assert_eq!(diff.planes[3], vec![0.25, 0.75]);
+    }
+
+    #[test]
+    fn t019_sss_from_reflection_matches_spec_times_intensity() {
+        let mut sample = arm_group();
+        let settings = TextureSettings {
+            sss_intensity: 2.0,
+            ..routed(&[("sss.rgb", "int.reflection")])
+        };
+        process_both(&mut sample, &settings);
+        let spec = sample.output.spec.unwrap().image;
+        let sss = sample.output.sss.unwrap().image;
+        for (spec_plane, sss_plane) in spec.planes.iter().zip(&sss.planes) {
+            for (spec_value, sss_value) in spec_plane.iter().zip(sss_plane) {
+                assert_close(*sss_value, (spec_value * 2.0).min(1.0));
+            }
+        }
+    }
+
+    #[test]
+    fn t019_missing_override_warns_and_does_not_fall_back() {
+        let mut sample = arm_group();
+        sample.sources.alpha = Some(source("t_alpha.png", mono(vec![0.5, 0.5])));
+        let settings = routed(&[("diff.a", "src.emissive.r"), ("emissive.rgb", "src.arm.a")]);
+        process_stage1(&mut sample, &settings.intermediate_settings()).unwrap();
+        let report = process_stage2(&mut sample, &settings).unwrap();
+        // The default alpha source exists but must not be used.
+        assert_eq!(sample.output.diff.as_ref().unwrap().image.channels(), 3);
+        assert!(sample.output.emissive.is_none());
+        assert_eq!(report.warnings.len(), 2, "{:?}", report.warnings);
+        assert!(report.warnings[0].contains("not present"));
+        assert!(report.warnings[1].contains("no such channel"));
+    }
+
+    #[test]
+    fn t019_disabled_gloss_writes_ddn_and_disabled_spec_skips_fallback() {
+        let mut sample = mixed_group();
+        process_both(&mut sample, &routed(&[("ddna.a", "none"), ("spec.rgb", "none")]));
+        assert!(sample.output.ddna.unwrap().filename.ends_with("_ddn.tif"));
+        assert!(sample.output.spec.is_none());
+    }
+
+    #[test]
+    fn t019_single_channel_broadcasts_into_rgb_slot() {
+        let mut sample = arm_group();
+        process_both(&mut sample, &routed(&[("emissive.rgb", "src.arm.g")]));
+        let emissive = sample.output.emissive.unwrap().image;
+        assert_eq!(emissive.channels(), 3);
+        for plane in &emissive.planes {
+            assert_eq!(plane, &vec![0.5, 0.4]);
+        }
     }
 }

@@ -3,10 +3,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::{
-    ArmOrder, DiffFormat, OutputResolution, Result, TexprocError, TextureSettings,
+    ArmOrder, DiffFormat, OutputResolution, Result, Routing, TexprocError, TextureSettings,
     TextureTypeSettings,
 };
 
@@ -109,6 +110,11 @@ pub fn texture_settings_from_value(value: &Value) -> Result<TextureSettings> {
                 }
             }
             "texture_types" => settings.texture_types = parse_texture_types(value)?,
+            "routing" => {
+                settings.routing = Routing::deserialize(value).map_err(|error| {
+                    TexprocError::new(format!("invalid routing: {error}"))
+                })?
+            }
             other => return Err(TexprocError::new(format!("unknown settings key `{other}`"))),
         }
     }
@@ -129,7 +135,7 @@ pub fn texture_settings_to_value(settings: &TextureSettings) -> Value {
         ArmOrder::Orm => "ORM",
         ArmOrder::Rma => "RMA",
     };
-    json!({
+    let mut value = json!({
         "output_resolution": output_resolution,
         "diff_format": diff_format,
         "normal_flip_green": settings.normal_flip_green,
@@ -158,7 +164,12 @@ pub fn texture_settings_to_value(settings: &TextureSettings) -> Value {
             "emissive": settings.texture_types.emissive,
             "sss": settings.texture_types.sss,
         }
-    })
+    });
+    // Only written when patched, so unpatched settings files keep their shape.
+    if !settings.routing.is_empty() {
+        value["routing"] = json!(settings.routing.to_string_map());
+    }
+    value
 }
 
 pub fn default_settings_path() -> PathBuf {
@@ -227,5 +238,22 @@ mod tests {
             texture_settings_from_value(&texture_settings_to_value(&settings)).unwrap(),
             settings
         );
+    }
+
+    #[test]
+    fn t019_routing_round_trips_and_is_omitted_when_empty() {
+        assert!(texture_settings_to_value(&TextureSettings::default())
+            .get("routing")
+            .is_none());
+        let value = json!({ "routing": { "diff.a": "src.arm.b", "sss.rgb": "int.reflection", "ddna.a": "none" } });
+        let settings = texture_settings_from_value(&value).unwrap();
+        assert_eq!(settings.routing.len(), 3);
+        assert_eq!(
+            texture_settings_from_value(&texture_settings_to_value(&settings)).unwrap(),
+            settings
+        );
+        for bad in [json!({ "routing": { "diff.x": "src.arm" } }), json!({ "routing": { "diff.a": "src.arm.q" } })] {
+            assert!(texture_settings_from_value(&bad).is_err());
+        }
     }
 }

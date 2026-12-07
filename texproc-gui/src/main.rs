@@ -572,7 +572,7 @@ impl WorkflowApp {
         self.process = Some(ProcessState {
             job: worker::start_process(
                 scan,
-                self.settings,
+                self.settings.clone(),
                 output,
                 rc_exe,
                 self.preferences.delete_tif_after_dds,
@@ -768,7 +768,7 @@ impl WorkflowApp {
                 groups,
                 diagnostics: Vec::new(),
             },
-            settings: self.settings,
+            settings: self.settings.clone(),
             output_dir,
             generate_dds: self.preferences.generate_dds,
             delete_tif: self.preferences.delete_tif_after_dds,

@@ -9,6 +9,7 @@ pub mod output;
 pub mod passthrough;
 pub mod pipeline;
 pub mod planar;
+pub mod routing;
 pub mod settings;
 
 pub use batch::{
@@ -31,6 +32,9 @@ pub use pipeline::{
     SourceTextures, Stage1Diagnostic, Stage1Report, Stage1Step, TextureGroup,
 };
 pub use planar::PlanarImage;
+pub use routing::{
+    Channel, ChannelRef, IntermediateSlot, Pool, Route, Routing, SourceSlot, TargetSlot,
+};
 pub use settings::{
     default_settings_path, load_texture_settings, save_texture_settings,
     texture_settings_from_value, texture_settings_to_value,
