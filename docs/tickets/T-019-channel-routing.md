@@ -111,7 +111,7 @@
 ### 驗證
 - `cargo test -p texproc --lib`：98/98（含新測試 14 個：routing 5、output 6、settings 1、batch 2）。
 - 沒有 patch 時與預設逐 byte 相同：`t019_empty_routing_is_identical_to_default_settings`，加上原有的 T-011/T-017 錨點單元測試全綠。
-- **錨點 7（4K fixture 對照）本機自動略過**：fixture／uv／ImageMagick 不在本機，`t011_fixture_comparison` 顯示 passed 但實際上 return 了。需要在有 fixture 的機器上重跑。
+- **版本前後對照（2026-12-08）**：重構已完成，業主決定不再以 Python 為基準，錨點 7 不再列為缺口。改為比對上一版：`v2.3.0` 與本分支的 `texproc process` 跑同一批合成輸入（5 組、19 張：metal/rough 全套、spec/gloss＋SSS、ARM、只有 basecolor、只有 height；含非正方形、奇數尺寸、16-bit、RGBA），分別用預設設定與一組非預設設定（128、diffuse_ao、process_metallic、metal_gate、generate_missing_*、dither、ORM 等），輸出 18／26 個檔案 **SHA-256 全部相同**。
 - `converter` 的 `cli_contract` 有 2 個失敗（`output_io_failure_exits_one`、`missing_preserve_mtl_reference_exits_two`）：`fixtures/car/car.fbx` 等檔案不在本機，跟本票無關。
 - clippy `-D warnings` 與 `cargo fmt --check` 在本票之前就不乾淨（`grouping.rs`、`io.rs`、`converter` 等）。本票新增或修改的程式碼沒有新的 clippy 問題，`routing.rs` 已 rustfmt。
 
