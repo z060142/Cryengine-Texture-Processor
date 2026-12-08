@@ -184,7 +184,10 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_inner_size(inner_size)
-            .with_min_inner_size([900.0, 560.0]),
+            .with_min_inner_size([900.0, 560.0])
+            // The top bar is the title bar (drag, min/max/close); edges resize
+            // through `resize_edges`.
+            .with_decorations(false),
         ..Default::default()
     };
     eframe::run_native(
@@ -1557,11 +1560,21 @@ impl WorkflowApp {
             .frame(
                 egui::Frame::new()
                     .fill(theme::PANEL2)
-                    .inner_margin(egui::Margin::symmetric(14, 7))
+                    .inner_margin(egui::Margin { left: 14, right: 0, top: 0, bottom: 0 })
                     .stroke(Stroke::new(1.0, theme::BORDER)),
             )
             .show(context, |ui| {
+                // Empty bar space acts as the window title bar. Registered before
+                // the widgets so buttons on top of it still get their clicks.
+                let drag = ui.interact(ui.max_rect(), Id::new("title_bar_drag"), Sense::click_and_drag());
+                let maximized = context.input(|input| input.viewport().maximized.unwrap_or(false));
+                if drag.double_clicked() {
+                    context.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                } else if drag.drag_started_by(egui::PointerButton::Primary) {
+                    context.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
                 ui.horizontal(|ui| {
+                    ui.set_min_height(TITLE_BAR_H);
                     ui.label(RichText::new(APP_TITLE).strong().size(14.0).color(theme::INK));
                     ui.label(
                         RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
@@ -1579,6 +1592,19 @@ impl WorkflowApp {
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        if window_button(ui, WindowButton::Close).clicked() {
+                            context.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        let toggle = if maximized { WindowButton::Restore } else { WindowButton::Maximize };
+                        if window_button(ui, toggle).clicked() {
+                            context.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                        }
+                        if window_button(ui, WindowButton::Minimize).clicked() {
+                            context.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+                        ui.add_space(10.0);
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         let label = format!("\u{2699} {}", t.settings_btn);
                         if ui.selectable_label(self.show_settings, label).clicked() {
                             self.show_settings = !self.show_settings;
@@ -3882,6 +3908,7 @@ impl eframe::App for WorkflowApp {
         self.export_modal(context);
         self.batch_modal(context);
         self.screenshot_hook(context);
+        resize_edges(context);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -4285,6 +4312,95 @@ struct RcPathResolution {
     path: Option<PathBuf>,
     source: &'static str,
     configured_invalid: bool,
+}
+
+/// Height of the combined title / top bar.
+const TITLE_BAR_H: f32 = 36.0;
+/// Width of the invisible resize band along the undecorated window's edges.
+const RESIZE_BAND: f32 = 5.0;
+
+#[derive(Clone, Copy, PartialEq)]
+enum WindowButton {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+/// A caption button (minimize / maximize / restore / close) drawn with plain
+/// strokes, sized like the Windows ones; Close turns red on hover.
+fn window_button(ui: &mut egui::Ui, kind: WindowButton) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(46.0, TITLE_BAR_H), Sense::click());
+    let hovered = response.hovered();
+    if hovered {
+        let fill = if kind == WindowButton::Close {
+            Color32::from_rgb(0xc4, 0x2b, 0x1c)
+        } else {
+            theme::PANEL3
+        };
+        ui.painter().rect_filled(rect, 0.0, fill);
+    }
+    let ink = if hovered { Color32::WHITE } else { theme::INK_SOFT };
+    let stroke = Stroke::new(1.0, ink);
+    let c = rect.center();
+    let painter = ui.painter();
+    match kind {
+        WindowButton::Minimize => {
+            painter.line_segment([c + egui::vec2(-5.0, 0.0), c + egui::vec2(5.0, 0.0)], stroke);
+        }
+        WindowButton::Maximize => {
+            painter.rect_stroke(egui::Rect::from_center_size(c, egui::vec2(10.0, 10.0)), 0.0, stroke, egui::StrokeKind::Inside);
+        }
+        WindowButton::Restore => {
+            let back = egui::Rect::from_center_size(c + egui::vec2(2.0, -2.0), egui::vec2(8.0, 8.0));
+            let front = egui::Rect::from_center_size(c + egui::vec2(-1.0, 1.0), egui::vec2(8.0, 8.0));
+            painter.rect_stroke(back, 0.0, stroke, egui::StrokeKind::Inside);
+            painter.rect_filled(front, 0.0, if hovered { theme::PANEL3 } else { theme::PANEL2 });
+            painter.rect_stroke(front, 0.0, stroke, egui::StrokeKind::Inside);
+        }
+        WindowButton::Close => {
+            painter.line_segment([c + egui::vec2(-5.0, -5.0), c + egui::vec2(5.0, 5.0)], stroke);
+            painter.line_segment([c + egui::vec2(-5.0, 5.0), c + egui::vec2(5.0, -5.0)], stroke);
+        }
+    }
+    response
+}
+
+/// Edge resizing for the undecorated window: a thin band along each edge
+/// shows the resize cursor and starts an OS resize on press. Also draws a 1 px
+/// frame so the window stays distinguishable from what is behind it.
+fn resize_edges(context: &egui::Context) {
+    let maximized = context.input(|input| input.viewport().maximized.unwrap_or(false));
+    if maximized {
+        return;
+    }
+    let rect = context.content_rect();
+    context
+        .layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::new("window_frame")))
+        .rect_stroke(rect, 0.0, Stroke::new(1.0, theme::BORDER_STRONG), egui::StrokeKind::Inside);
+    let Some(pointer) = context.input(|input| input.pointer.hover_pos()) else {
+        return;
+    };
+    let west = pointer.x - rect.left() <= RESIZE_BAND;
+    let east = rect.right() - pointer.x <= RESIZE_BAND;
+    let north = pointer.y - rect.top() <= RESIZE_BAND;
+    let south = rect.bottom() - pointer.y <= RESIZE_BAND;
+    use egui::{CursorIcon, ResizeDirection};
+    let (direction, cursor) = match (north, south, west, east) {
+        (true, _, true, _) => (ResizeDirection::NorthWest, CursorIcon::ResizeNorthWest),
+        (true, _, _, true) => (ResizeDirection::NorthEast, CursorIcon::ResizeNorthEast),
+        (_, true, true, _) => (ResizeDirection::SouthWest, CursorIcon::ResizeSouthWest),
+        (_, true, _, true) => (ResizeDirection::SouthEast, CursorIcon::ResizeSouthEast),
+        (true, ..) => (ResizeDirection::North, CursorIcon::ResizeNorth),
+        (_, true, ..) => (ResizeDirection::South, CursorIcon::ResizeSouth),
+        (_, _, true, _) => (ResizeDirection::West, CursorIcon::ResizeWest),
+        (_, _, _, true) => (ResizeDirection::East, CursorIcon::ResizeEast),
+        _ => return,
+    };
+    context.set_cursor_icon(cursor);
+    if context.input(|input| input.pointer.primary_pressed()) {
+        context.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
+    }
 }
 
 /// Short name of where rc.exe was found, for "Using <source> CryEngine path".
