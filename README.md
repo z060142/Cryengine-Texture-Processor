@@ -1,21 +1,23 @@
-# CryEngine Texture Processor (v2)
+# CryEngine Texture Processor
 
 [中文版說明](README_ZH.md)
 
-Converts PBR texture sets and FBX models into CryEngine-ready assets. v2 is a
-full Rust rewrite of the original Python tool (now frozen under [`legacy/`](legacy/)).
+Turns PBR texture sets and FBX models into CryEngine-ready assets.
+Metalness + Base Color textures are automatically converted to CryEngine's
+Glossiness + Reflectance workflow, written as `_diff` / `_spec` / `_ddna` /
+`_displ` TIFs and compiled to DDS through RC.exe. FBX models come out as
+`.mtl`, `.mtl.cryasset` and an RC import request.
 
-## Components
+![Workbench](docs/images/workbench.png)
 
-| Crate | What it does |
+## Programs
+
+| Executable | What it does |
 |---|---|
-| `texproc` | CLI: scans/groups texture files, converts PBR (metallic/roughness) sets to CryEngine `_diff` / `_spec` / `_ddna` / `_displ` TIF outputs, drives RC.exe for DDS |
-| `texproc-gui` | Workbench GUI: texture group review, batch conversion, FBX ingest, model export (`.mtl` + `.mtl.cryasset` + RC request JSON) |
-| `converter` | CLI: FBX (via ufbx) → CryEngine `.mtl` + RC import-request JSON, material diagnostics |
-| `ce-schema` | Shared CryEngine schema/policy tables (embedded snapshot) |
-
-All executables are statically linked (`+crt-static`, see `.cargo/config.toml`)
-and land in `target/release/`.
+| `texproc-gui` | The everyday workbench: group review, batch conversion, channel routing, FBX import and model export |
+| `texproc` | Texture CLI: `scan` groups into JSON, `process` writes the TIFs |
+| `converter` | FBX CLI: `convert` writes `.mtl` + RC request; also `dump` / `report` / `validate` / `locate-rc` |
+| `ce-schema` | CryEngine rule tables shared by the three above (library) |
 
 ## Build
 
@@ -23,28 +25,21 @@ and land in `target/release/`.
 cargo build --release
 ```
 
-Requires stable Rust (2021 edition) on Windows (x86_64-pc-windows-msvc).
+Needs Windows and stable Rust. Executables are statically linked and land in
+`target/release/`.
 
 ## Acceptance gates
 
 ```powershell
-.\run_gates.ps1          # full run (RC smoke auto-skips if RC.exe not found)
-.\run_gates.ps1 -SkipRC  # skip the optional RC.exe smoke tests
+.\run_gates.ps1          # add -SkipRC to skip the RC.exe tests
 ```
 
-Run from **PowerShell only** — Git Bash (MSYS) rewrites `/`-prefixed arguments
-(JSON pointers, RC flags) and breaks the gates. Requires `cargo` and `uv`; the
-Python side of the gates (golden comparisons, E2E harness) lives in `legacy/`
-and runs via `uv run --project legacy`.
+PowerShell only (Git Bash rewrites `/`-prefixed arguments). Needs `cargo` and
+`uv`; RC tests skip themselves when RC.exe is not found.
 
-Optional RC smoke: set `CE_RC_EXE` to your `rc.exe` path, or install CRYENGINE
-5.7 LTS at the default location.
+## Finding rc.exe
 
-Finding `rc.exe` (GUI and `converter locate-rc`, first existing file wins):
-the configured RC Path, `CE_RC_EXE`, `ENG_RootPath` in
-`HKCU\Software\Crytek\Settings` (then HKLM), the engines in
-`%ProgramData%\Crytek\CRYENGINE\cryengine.json`, every version under the
-Launcher's `enginesDir`, then the legacy `S:\` default. Each engine root maps to
-`<root>\Tools\rc\rc.exe`; `PATH` is never searched (its `rc.exe` is usually the
-Windows SDK resource compiler). `converter locate-rc` prints every candidate.
-
+In order: configured RC Path → `CE_RC_EXE` → registry `ENG_RootPath` →
+`cryengine.json` → the Launcher's `enginesDir` → the old `S:\` default.
+`PATH` is never searched (its `rc.exe` is usually the Windows SDK one).
+`converter locate-rc` lists every candidate.
