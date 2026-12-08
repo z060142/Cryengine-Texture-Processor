@@ -149,6 +149,15 @@ const DRAWER_THUMB: f32 = 92.0;
 const DRAWER_LABEL_H: f32 = 20.0;
 const DRAWER_PREVIEW: f32 = 240.0;
 const DRAWER_PAD: f32 = 12.0;
+/// The drawer's large preview never gets narrower than this.
+const DRAWER_PREVIEW_MIN_W: f32 = 200.0;
+/// Narrowest the type cells / name / Unassigned may get before the table scrolls.
+const GROUP_CELL_MIN: f32 = 24.0;
+const GROUP_NAME_MIN: f32 = 150.0;
+const GROUP_UNKNOWN_MIN: f32 = 96.0;
+/// Header labels for narrow type cells (same order as GROUP_COLUMNS).
+const GROUP_SHORT_LABELS: [&str; 12] =
+    ["Col", "Nrm", "Spc", "Gls", "Rgh", "Mtl", "Hgt", "AO", "A", "Em", "SSS", "ARM"];
 const IMAGE_FILTER: &str = "Images (png, jpg, jpeg, tif, tiff, exr, hdr, tga, bmp, webp)\0*.png;*.jpg;*.jpeg;*.tif;*.tiff;*.exr;*.hdr;*.tga;*.bmp;*.webp\0All files (*.*)\0*.*\0";
 const FBX_FILTER: &str = "FBX models (*.fbx)\0*.fbx\0All files (*.*)\0*.*\0";
 const JSON_FILTER: &str = "JSON files (*.json)\0*.json\0All files (*.*)\0*.*\0";
@@ -163,10 +172,19 @@ fn main() -> eframe::Result {
     // Any number of paths may be passed (textures, folders, and/or FBX files) —
     // FBX args load as separate model-list entries (batch import / screenshots).
     let initial_paths = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    // Test hook: TEXPROC_GUI_SCREENSHOT_SIZE=<w>x<h> (logical points) simulates
+    // a small or highly scaled screen, e.g. 1280x720 = 1920x1080 at 150 %.
+    let inner_size = std::env::var("TEXPROC_GUI_SCREENSHOT_SIZE")
+        .ok()
+        .and_then(|value| {
+            let (width, height) = value.split_once('x')?;
+            Some([width.trim().parse().ok()?, height.trim().parse().ok()?])
+        })
+        .unwrap_or([1440.0, 900.0]);
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
-            .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([1100.0, 680.0]),
+            .with_inner_size(inner_size)
+            .with_min_inner_size([900.0, 560.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -437,6 +455,8 @@ struct WorkflowApp {
     show_diagnostics: bool,
     /// Settings window (set-once options: language, folders, CE export, RC).
     show_settings: bool,
+    /// Whether the first-frame "window larger than monitor" check ran.
+    fitted_to_monitor: bool,
     /// Test hook: `TEXPROC_GUI_SCREENSHOT=<png>` saves one frame once loading
     /// settles, then closes the window (verification without a visible desktop).
     screenshot: Option<ScreenshotHook>,
@@ -460,6 +480,7 @@ impl WorkflowApp {
             process_modal_open: false,
             show_diagnostics: false,
             show_settings: false,
+            fitted_to_monitor: false,
             screenshot: ScreenshotHook::from_env(),
             model: ModelState::default(),
             status: String::new(),
@@ -877,6 +898,12 @@ impl WorkflowApp {
             .iter()
             .filter_map(|&index| self.texture.files.get(index).cloned())
             .collect::<Vec<_>>();
+        self.add_related_for(selected);
+    }
+
+    /// Add Related for explicit textures (the import-list selection, or every
+    /// texture of a group from its drawer).
+    fn add_related_for(&mut self, selected: Vec<PathBuf>) {
         if selected.is_empty() {
             self.status = self.t().select_textures_first.to_owned();
             return;
@@ -1974,8 +2001,8 @@ impl WorkflowApp {
     fn left_panel(&mut self, context: &egui::Context) {
         egui::SidePanel::left("imports")
             .resizable(true)
-            .default_width(300.0)
-            .min_width(260.0)
+            .default_width((context.content_rect().width() * 0.2).clamp(230.0, 300.0))
+            .min_width(220.0)
             .max_width(430.0)
             .show(context, |ui| {
                 let t = self.t();
@@ -2352,8 +2379,8 @@ impl WorkflowApp {
     fn right_panel(&mut self, context: &egui::Context) {
         egui::SidePanel::right("inspector")
             .resizable(true)
-            .default_width(350.0)
-            .min_width(320.0)
+            .default_width((context.content_rect().width() * 0.24).clamp(290.0, 350.0))
+            .min_width(270.0)
             .max_width(460.0)
             .show(context, |ui| {
                 // Batch actions stay pinned at the bottom; the inspector scrolls above.
@@ -2392,6 +2419,8 @@ impl WorkflowApp {
         let t = self.t();
         match self.tab {
             WorkflowTab::Textures => {
+                self.output_type_toggles(ui);
+                ui.separator();
                 theme::section_label(ui, t.inspector_conversion);
                 self.common_settings(ui);
                 ui.add_space(4.0);
@@ -2460,11 +2489,15 @@ impl WorkflowApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .fixed_size([640.0, 600.0])
+            .fixed_size([
+                640.0_f32.min(context.content_rect().width() - 40.0),
+                600.0_f32.min(context.content_rect().height() - 90.0),
+            ])
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
             .show(context, |ui| {
-                ScrollArea::vertical().max_height(540.0).show(ui, |ui| {
-                    ui.set_width(624.0);
+                let body_h = (context.content_rect().height() - 150.0).clamp(200.0, 540.0);
+                ScrollArea::vertical().max_height(body_h).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     theme::section_label(ui, t.settings_general);
                     self.language_selector(ui);
                     ui.add_space(4.0);
@@ -2640,24 +2673,25 @@ impl WorkflowApp {
         }
     }
 
+    /// Which CryEngine outputs to write; its own inspector section (it was
+    /// inside Advanced, but it changes per batch).
+    fn output_type_toggles(&mut self, ui: &mut egui::Ui) {
+        let t = self.t();
+        theme::section_label(ui, t.output_texture_types);
+        let types = &mut self.settings.texture_types;
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut types.diff, t.tt_diff);
+            ui.checkbox(&mut types.spec, t.tt_spec);
+            ui.checkbox(&mut types.ddna, t.tt_ddna);
+            ui.checkbox(&mut types.displ, t.tt_displ);
+            ui.checkbox(&mut types.emissive, t.tt_emissive);
+            ui.checkbox(&mut types.sss, t.tt_sss);
+        });
+    }
+
     fn advanced_settings(&mut self, ui: &mut egui::Ui) {
         let t = self.t();
         ui.collapsing(t.advanced_heading, |ui| {
-            ui.strong(t.output_texture_types);
-            Grid::new("texture_type_toggles")
-                .num_columns(2)
-                .show(ui, |ui| {
-                    ui.checkbox(&mut self.settings.texture_types.diff, t.tt_diff);
-                    ui.checkbox(&mut self.settings.texture_types.spec, t.tt_spec);
-                    ui.end_row();
-                    ui.checkbox(&mut self.settings.texture_types.ddna, t.tt_ddna);
-                    ui.checkbox(&mut self.settings.texture_types.displ, t.tt_displ);
-                    ui.end_row();
-                    ui.checkbox(&mut self.settings.texture_types.emissive, t.tt_emissive);
-                    ui.checkbox(&mut self.settings.texture_types.sss, t.tt_sss);
-                    ui.end_row();
-                });
-            ui.add_space(6.0);
             ui.checkbox(&mut self.settings.normalize_height, t.normalize_height);
             ui.checkbox(&mut self.settings.dither, t.dither);
             ui.checkbox(
@@ -2817,7 +2851,7 @@ impl WorkflowApp {
         if ui
             .add_enabled(
                 !processing && group_count > 0,
-                action_button(t.process_textures_btn, self.tab == WorkflowTab::Textures, ui.available_width(), 42.0),
+                action_button(t.process_textures_btn, self.tab == WorkflowTab::Textures, ui.available_width(), action_height(ui, 42.0)),
             )
             .clicked()
         {
@@ -2904,7 +2938,7 @@ impl WorkflowApp {
         if ui
             .add_enabled(
                 single_ok && !exporting,
-                action_button(t.export_ce_model_btn, self.tab == WorkflowTab::Model, ui.available_width(), 36.0),
+                action_button(t.export_ce_model_btn, self.tab == WorkflowTab::Model, ui.available_width(), action_height(ui, 36.0)),
             )
             .on_hover_text(t.export_ce_model_hover)
             .clicked()
@@ -2915,7 +2949,7 @@ impl WorkflowApp {
         if ui
             .add_enabled(
                 !self.model.entries.is_empty() && !exporting,
-                action_button(t.export_all_btn, false, ui.available_width(), 34.0),
+                action_button(t.export_all_btn, false, ui.available_width(), action_height(ui, 34.0)),
             )
             .on_hover_text(t.export_all_hover)
             .clicked()
@@ -3045,16 +3079,18 @@ impl WorkflowApp {
         // Single-expand accordion. Every row is laid out from fixed-width
         // cells, so columns line up without a Grid, and an expanded group can
         // insert its full-width drawer right under its own row.
-        let type_total = GROUP_CELL_W * GROUP_COLUMNS.len() as f32;
-        let name_w = (ui.available_width()
-            - type_total
-            - GROUP_UNKNOWN_W
-            - GROUP_PATCH_W
-            - GROUP_CHEVRON_W
-            - 40.0)
-            .clamp(150.0, 260.0);
-        let row_w = GROUP_CHEVRON_W + name_w + type_total + GROUP_UNKNOWN_W + GROUP_PATCH_W
-            + GROUP_CELL_GAP * (GROUP_COLUMNS.len() as f32 + 4.0);
+        // Responsive columns: on a narrow centre (small or 150 % scaled screen)
+        // the type cells and Unassigned shrink before the name does, and the
+        // headers switch to short labels.
+        let available = ui.available_width() - 24.0;
+        let fixed = GROUP_CHEVRON_W + GROUP_PATCH_W + GROUP_CELL_GAP * (GROUP_COLUMNS.len() as f32 + 4.0);
+        let cell_w = ((available - fixed - GROUP_NAME_MIN - GROUP_UNKNOWN_W) / GROUP_COLUMNS.len() as f32)
+            .clamp(GROUP_CELL_MIN, GROUP_CELL_W);
+        let unknown_w = if cell_w < GROUP_CELL_W { GROUP_UNKNOWN_MIN } else { GROUP_UNKNOWN_W };
+        let type_total = cell_w * GROUP_COLUMNS.len() as f32;
+        let name_w = (available - fixed - type_total - unknown_w).clamp(GROUP_NAME_MIN, 260.0);
+        let row_w = fixed + name_w + type_total + unknown_w;
+        let widths = GroupWidths { name: name_w, cell: cell_w, unknown: unknown_w, row: row_w };
 
         let mut actions = GroupActions::default();
         ScrollArea::both()
@@ -3068,12 +3104,13 @@ impl WorkflowApp {
                     fixed_cell(ui, name_w, GROUP_ROW_H, egui::Align::LEFT, |ui| {
                         theme::section_label(ui, t.group_col);
                     });
-                    for (_, label) in GROUP_COLUMNS {
-                        fixed_cell(ui, GROUP_CELL_W, GROUP_ROW_H, egui::Align::Center, |ui| {
-                            ui.label(RichText::new(label).size(10.0).color(theme::MUTED));
+                    for ((_, label), short) in GROUP_COLUMNS.iter().zip(GROUP_SHORT_LABELS) {
+                        fixed_cell(ui, cell_w, GROUP_ROW_H, egui::Align::Center, |ui| {
+                            let text = if cell_w < GROUP_CELL_W { short } else { label };
+                            ui.label(RichText::new(text).size(10.0).color(theme::MUTED)).on_hover_text(*label);
                         });
                     }
-                    fixed_cell(ui, GROUP_UNKNOWN_W, GROUP_ROW_H, egui::Align::LEFT, |ui| {
+                    fixed_cell(ui, unknown_w, GROUP_ROW_H, egui::Align::LEFT, |ui| {
                         theme::section_label(ui, t.unassigned_col);
                     });
                     fixed_cell(ui, GROUP_PATCH_W, GROUP_ROW_H, egui::Align::Center, |ui| {
@@ -3082,9 +3119,9 @@ impl WorkflowApp {
                 });
                 for &index in &visible {
                     let open = self.texture.selected_group == Some(index);
-                    self.group_row(ui, t, &groups[index], index, open, name_w, row_w, &mut actions);
+                    self.group_row(ui, t, &groups[index], index, open, &widths, &mut actions);
                     if open {
-                        self.group_drawer(ui, t, &groups[index], index, row_w, &mut actions);
+                        self.group_drawer(ui, t, &groups[index], index, &widths, &mut actions);
                     }
                 }
             });
@@ -3101,10 +3138,10 @@ impl WorkflowApp {
         group: &ScanGroup,
         index: usize,
         open: bool,
-        name_w: f32,
-        row_w: f32,
+        widths: &GroupWidths,
         actions: &mut GroupActions,
     ) {
+        let (name_w, row_w) = (widths.name, widths.row);
         let has_unknown = !group.unknown.is_empty();
         let was_unknown = self.texture.ever_unknown.contains(&group.key);
         // A renamed group gets a second line with its original (scanned) name.
@@ -3160,7 +3197,7 @@ impl WorkflowApp {
             });
         });
         for (source_type, _) in GROUP_COLUMNS {
-            fixed_cell(ui, GROUP_CELL_W, GROUP_ROW_H, egui::Align::Center, |ui| {
+            fixed_cell(ui, widths.cell, GROUP_ROW_H, egui::Align::Center, |ui| {
                 let entry = group.slots.get(source_type);
                 let sense = if entry.is_some() { Sense::click() } else { Sense::hover() };
                 let (rect, response) = ui.allocate_exact_size([13.0, 13.0].into(), sense);
@@ -3173,11 +3210,11 @@ impl WorkflowApp {
                 }
             });
         }
-        fixed_cell(ui, GROUP_UNKNOWN_W, GROUP_ROW_H, egui::Align::LEFT, |ui| {
+        fixed_cell(ui, widths.unknown, GROUP_ROW_H, egui::Align::LEFT, |ui| {
             if has_unknown {
                 let mut pick = String::new();
                 ComboBox::from_id_salt(("assign", index))
-                    .width(GROUP_UNKNOWN_W - 10.0)
+                    .width(widths.unknown - 10.0)
                     .selected_text(
                         RichText::new(fill(t.assign_combo, &[&group.unknown.len().to_string()]))
                             .color(theme::WARN),
@@ -3225,9 +3262,13 @@ impl WorkflowApp {
         t: &'static Strings,
         group: &ScanGroup,
         index: usize,
-        row_w: f32,
+        widths: &GroupWidths,
         actions: &mut GroupActions,
     ) {
+        // The drawer spans what is visible, not the (possibly scrolled) table.
+        let row_w = widths.row.min(ui.clip_rect().width() - 8.0).max(360.0);
+        let per_row = (((row_w - 2.0 * DRAWER_PAD - DRAWER_PREVIEW_MIN_W) / (DRAWER_THUMB + 8.0)) as usize)
+            .clamp(2, DRAWER_PER_ROW);
         let entries = drawer_entries(group);
         // Start decoding thumbnails we do not have yet.
         for (path, _) in &entries {
@@ -3240,7 +3281,7 @@ impl WorkflowApp {
             self.texture.rename = Some((group.key.clone(), group.base_name.clone()));
         }
 
-        let rows = entries.len().div_ceil(DRAWER_PER_ROW).max(1) as f32;
+        let rows = entries.len().div_ceil(per_row).max(1) as f32;
         let thumbs_h = rows * (DRAWER_THUMB + DRAWER_LABEL_H + 8.0);
         let controls_h = 2.0 * (ui.spacing().interact_size.y + 8.0) + 20.0;
         let preview = DRAWER_PREVIEW;
@@ -3266,12 +3307,12 @@ impl WorkflowApp {
         let shown = self.preview.requested_path.clone().or_else(|| self.preview.loaded_path.clone());
 
         // Left: thumbnails + controls.
-        let left_w = DRAWER_PER_ROW as f32 * (DRAWER_THUMB + 8.0);
+        let left_w = per_row as f32 * (DRAWER_THUMB + 8.0);
         ui.allocate_ui_with_layout(
             egui::vec2(left_w, inner.height()),
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
-                for chunk in entries.chunks(DRAWER_PER_ROW) {
+                for chunk in entries.chunks(per_row) {
                     ui.horizontal(|ui| {
                         for (path, source_type) in chunk {
                             let selected = shown.as_deref() == Some(Path::new(path));
@@ -3315,6 +3356,13 @@ impl WorkflowApp {
                         .clicked()
                     {
                         actions.patch = Some(index);
+                    }
+                    if ui
+                        .button(t.add_related)
+                        .on_hover_text(t.add_related_hover)
+                        .clicked()
+                    {
+                        actions.related = Some(index);
                     }
                     ui.label(RichText::new(t.collapse_hint).size(11.0).color(theme::MUTED2));
                 });
@@ -3451,6 +3499,13 @@ impl WorkflowApp {
         }
         if let Some(index) = actions.patch {
             self.texture.patch_window = Some(PatchWindow::open(context, &groups[index]));
+        }
+        if let Some(index) = actions.related {
+            let paths = drawer_entries(&groups[index])
+                .into_iter()
+                .map(|(path, _)| PathBuf::from(path))
+                .collect();
+            self.add_related_for(paths);
         }
     }
 
@@ -3812,6 +3867,19 @@ impl eframe::App for WorkflowApp {
         if !paths.is_empty() {
             self.receive_paths(paths);
         }
+        if !self.fitted_to_monitor {
+            self.fitted_to_monitor = true;
+            // A 1440x900 window does not fit e.g. 1920x1080 at 150 % scaling.
+            let (inner, monitor) = context.input(|input| {
+                let viewport = input.viewport();
+                (viewport.inner_rect, viewport.monitor_size)
+            });
+            if let (Some(inner), Some(monitor)) = (inner, monitor) {
+                if inner.width() > monitor.x || inner.height() > monitor.y - 40.0 {
+                    context.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                }
+            }
+        }
         self.poll_workers(context);
         self.poll_thumbs(context);
         self.top_bar(context);
@@ -3975,6 +4043,11 @@ fn fixed_cell(
     .rect
 }
 
+/// Action-bar button height: compact on short (small or highly scaled) screens.
+fn action_height(ui: &egui::Ui, height: f32) -> f32 {
+    if ui.ctx().content_rect().height() < 820.0 { 28.0 } else { height }
+}
+
 /// Bottom-bar action button; the active page's main action is accent-filled.
 fn action_button(text: &str, primary: bool, width: f32, height: f32) -> egui::Button<'static> {
     if primary {
@@ -3983,6 +4056,14 @@ fn action_button(text: &str, primary: bool, width: f32, height: f32) -> egui::Bu
         egui::Button::new(RichText::new(text.to_owned()).strong().size(14.0))
             .min_size(egui::vec2(width, height))
     }
+}
+
+/// Column widths of the groups accordion for the current frame.
+struct GroupWidths {
+    name: f32,
+    cell: f32,
+    unknown: f32,
+    row: f32,
 }
 
 /// What one frame of the group accordion asked for; applied after drawing.
@@ -3994,6 +4075,8 @@ struct GroupActions {
     assign: Option<(usize, String)>,
     rename: Option<(usize, String)>,
     patch: Option<usize>,
+    /// Add Related for this group's textures.
+    related: Option<usize>,
 }
 
 /// The group's scanned (pre-rename) name: every entry keeps the base name it
