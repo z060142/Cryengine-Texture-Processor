@@ -310,6 +310,61 @@ impl ReviewDocument {
         }
     }
 
+    /// Rename a group's output base name (output files are `<name>_diff.tif`
+    /// etc.). The group key is kept, so patch windows and unknown assignment
+    /// still find the group. Names must be non-empty, file-name safe and
+    /// unique among groups (case-insensitive, like Windows paths).
+    pub fn rename_group(&mut self, group_index: usize, name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("Group name cannot be empty.".to_owned());
+        }
+        if let Some(bad) = name
+            .chars()
+            .find(|c| matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control())
+        {
+            return Err(format!("Group name cannot contain '{bad}'."));
+        }
+        if self
+            .scan
+            .groups
+            .iter()
+            .enumerate()
+            .any(|(index, group)| index != group_index && group.base_name.eq_ignore_ascii_case(name))
+        {
+            return Err(format!("Another group is already named '{name}'."));
+        }
+        let group = self
+            .scan
+            .groups
+            .get_mut(group_index)
+            .ok_or_else(|| format!("group index {group_index} is out of range"))?;
+        if group.base_name != name {
+            group.base_name = name.to_owned();
+            self.dirty = true;
+        }
+        Ok(())
+    }
+
+    /// Every group's base name by key, to carry renames across a re-scan.
+    pub fn names_by_key(&self) -> BTreeMap<String, String> {
+        self.scan
+            .groups
+            .iter()
+            .map(|group| (group.key.clone(), group.base_name.clone()))
+            .collect()
+    }
+
+    /// Re-apply names saved with [`Self::names_by_key`] to groups with the same
+    /// key. Groups that no longer exist are dropped silently.
+    pub fn restore_names(&mut self, names: &BTreeMap<String, String>) {
+        for group in &mut self.scan.groups {
+            if let Some(saved) = names.get(&group.key) {
+                group.base_name = saved.clone();
+            }
+        }
+    }
+
     pub fn save(&mut self) -> Result<(), String> {
         let json = serde_json::to_string_pretty(&self.scan)
             .map_err(|error| format!("failed to serialize groups JSON: {error}"))?;
@@ -700,5 +755,29 @@ mod tests {
 
         assert_eq!(rescanned.set_all_group_routing(&Routing::default()), 1);
         assert!(rescanned.scan().groups[0].routing.is_empty());
+    }
+
+    #[test]
+    fn rename_group_validates_and_survives_rescan() {
+        let mut two = scan();
+        let mut other = two.groups[0].clone();
+        other.key = "wood".to_owned();
+        other.base_name = "Wood".to_owned();
+        two.groups.push(other);
+        let mut document = ReviewDocument::from_scan(PathBuf::new(), two.clone()).unwrap();
+
+        assert!(document.rename_group(0, "  ").is_err());
+        assert!(document.rename_group(0, "Bad:Name").is_err());
+        assert!(document.rename_group(0, "wood").is_err(), "case-insensitive duplicate");
+        document.rename_group(0, " Granite ").unwrap();
+        assert_eq!(document.scan().groups[0].base_name, "Granite");
+        assert_eq!(document.scan().groups[0].key, "stone", "key is kept");
+        assert!(document.is_dirty());
+
+        let names = document.names_by_key();
+        let mut rescanned = ReviewDocument::from_scan(PathBuf::new(), two).unwrap();
+        rescanned.restore_names(&names);
+        assert_eq!(rescanned.scan().groups[0].base_name, "Granite");
+        assert_eq!(rescanned.scan().groups[1].base_name, "Wood");
     }
 }

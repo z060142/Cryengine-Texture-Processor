@@ -137,10 +137,18 @@ const GROUP_COLUMNS: [(&str, &str); 12] = [
     ("sss", "SSS"),
     ("arm", "ARM"),
 ];
-const GROUP_CELL_W: f32 = 38.0;
-const GROUP_UNKNOWN_W: f32 = 134.0;
+const GROUP_CELL_W: f32 = 32.0;
+const GROUP_UNKNOWN_W: f32 = 120.0;
 const GROUP_PATCH_W: f32 = 46.0;
 const GROUP_ROW_H: f32 = 26.0;
+const GROUP_CHEVRON_W: f32 = 18.0;
+const GROUP_CELL_GAP: f32 = 2.0;
+/// Drawer layout: thumbnails per row, thumbnail edge, label strip, preview height.
+const DRAWER_PER_ROW: usize = 6;
+const DRAWER_THUMB: f32 = 92.0;
+const DRAWER_LABEL_H: f32 = 20.0;
+const DRAWER_PREVIEW: f32 = 240.0;
+const DRAWER_PAD: f32 = 12.0;
 const IMAGE_FILTER: &str = "Images (png, jpg, jpeg, tif, tiff, exr, hdr, tga, bmp, webp)\0*.png;*.jpg;*.jpeg;*.tif;*.tiff;*.exr;*.hdr;*.tga;*.bmp;*.webp\0All files (*.*)\0*.*\0";
 const FBX_FILTER: &str = "FBX models (*.fbx)\0*.fbx\0All files (*.*)\0*.*\0";
 const JSON_FILTER: &str = "JSON files (*.json)\0*.json\0All files (*.*)\0*.*\0";
@@ -290,10 +298,21 @@ struct TextureState {
     /// Group keys that had unknowns at scan time — lets the Unassigned column
     /// show "✓ Assigned" (all resolved) versus "—" (never had unknowns).
     ever_unknown: BTreeSet<String>,
-    /// T-019 node window for one group (opened by double-clicking its row).
+    /// T-019 node window for one group (opened from the group drawer).
     patch_window: Option<PatchWindow>,
     /// Imported-texture row to scroll into view on the next frame.
     scroll_to_file: Option<usize>,
+    /// Thumbnails of the expanded group's textures (drawer).
+    thumbs: BTreeMap<PathBuf, Thumb>,
+    /// Rename field of the expanded group: (group key, edited name).
+    rename: Option<(String, String)>,
+}
+
+/// One drawer thumbnail: still decoding, ready, or failed.
+enum Thumb {
+    Loading(Receiver<PreviewEvent>),
+    Ready(TextureHandle),
+    Failed,
 }
 
 #[derive(Default)]
@@ -1005,6 +1024,13 @@ impl WorkflowApp {
                     .as_ref()
                     .map(ReviewDocument::routing_by_key)
                     .unwrap_or_default();
+                // Group renames survive a re-scan the same way.
+                let carried_names = self
+                    .texture
+                    .document
+                    .as_ref()
+                    .map(ReviewDocument::names_by_key)
+                    .unwrap_or_default();
                 self.texture.document = ReviewDocument::from_scan(PathBuf::new(), scan)
                     .map_or_else(
                         |error| {
@@ -1013,6 +1039,7 @@ impl WorkflowApp {
                         },
                         |mut document| {
                             document.restore_routing(&carried_routing);
+                            document.restore_names(&carried_names);
                             Some(document)
                         },
                     );
@@ -1045,6 +1072,27 @@ impl WorkflowApp {
             ScanEvent::Failed(error) => {
                 self.status = fill(self.t().scan_failed, &[&error]);
             }
+        }
+    }
+
+    /// Collect finished drawer thumbnails (decoded on worker threads).
+    fn poll_thumbs(&mut self, context: &egui::Context) {
+        let mut pending = false;
+        for (path, thumb) in self.texture.thumbs.iter_mut() {
+            let Thumb::Loading(receiver) = thumb else {
+                continue;
+            };
+            match receiver.try_recv() {
+                Ok(PreviewEvent::Completed(image)) => {
+                    let name = format!("thumb:{}", path.display());
+                    *thumb = Thumb::Ready(context.load_texture(name, image.color, egui::TextureOptions::LINEAR));
+                }
+                Ok(PreviewEvent::Failed { .. }) | Err(TryRecvError::Disconnected) => *thumb = Thumb::Failed,
+                Err(TryRecvError::Empty) => pending = true,
+            }
+        }
+        if pending {
+            context.request_repaint_after(Duration::from_millis(100));
         }
     }
 
@@ -2954,16 +3002,17 @@ impl WorkflowApp {
     }
 
     fn central_panel(&mut self, context: &egui::Context) {
-        egui::CentralPanel::default().show(context, |ui| {
-            egui::TopBottomPanel::top("preview_pane")
-                .resizable(true)
-                .default_height(300.0)
-                .min_height(150.0)
-                .show_inside(ui, |ui| self.preview_panel(ui));
-            egui::CentralPanel::default().show_inside(ui, |ui| match self.tab {
-                WorkflowTab::Textures => self.groups_panel(ui),
-                WorkflowTab::Model => self.model_workspace(ui),
-            });
+        egui::CentralPanel::default().show(context, |ui| match self.tab {
+            // Texture page: the preview lives inside the expanded group drawer.
+            WorkflowTab::Textures => self.groups_panel(ui),
+            WorkflowTab::Model => {
+                egui::TopBottomPanel::top("preview_pane")
+                    .resizable(true)
+                    .default_height(300.0)
+                    .min_height(150.0)
+                    .show_inside(ui, |ui| self.preview_panel(ui));
+                egui::CentralPanel::default().show_inside(ui, |ui| self.model_workspace(ui));
+            }
         });
     }
 
@@ -3079,14 +3128,12 @@ impl WorkflowApp {
         let groups = document.scan().groups.clone();
         let query = self.texture.group_search.trim().to_lowercase();
         let unknown_groups = groups.iter().filter(|g| !g.unknown.is_empty()).count();
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.heading(t.detected_groups_heading);
-            ui.weak(fill(t.groups_paren_count, &[&groups.len().to_string()]));
+            ui.label(RichText::new(t.detected_groups_heading).strong().size(15.0).color(theme::INK));
+            ui.label(RichText::new(fill(t.groups_paren_count, &[&groups.len().to_string()])).color(theme::MUTED));
             if unknown_groups > 0 {
-                ui.colored_label(
-                    Color32::from_rgb(200, 130, 40),
-                    fill(t.to_assign, &[&unknown_groups.to_string()]),
-                );
+                ui.colored_label(theme::WARN, fill(t.to_assign, &[&unknown_groups.to_string()]));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.checkbox(&mut self.texture.review_only, t.unknown_only);
@@ -3109,224 +3156,427 @@ impl WorkflowApp {
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
 
-        // One egui::Grid holds the header row AND every group row, so all
-        // columns share identical x positions regardless of name length. The
-        // name column is width-clamped + truncated so a long stem can never
-        // push the indicator columns out of alignment. Full-row selection /
-        // amber highlights are painted as a single rect behind each row.
+        // Single-expand accordion. Every row is laid out from fixed-width
+        // cells, so columns line up without a Grid, and an expanded group can
+        // insert its full-width drawer right under its own row.
         let type_total = GROUP_CELL_W * GROUP_COLUMNS.len() as f32;
-        let name_w = (ui.available_width() - type_total - GROUP_UNKNOWN_W - GROUP_PATCH_W - 30.0)
-            .clamp(150.0, 232.0);
+        let name_w = (ui.available_width()
+            - type_total
+            - GROUP_UNKNOWN_W
+            - GROUP_PATCH_W
+            - GROUP_CHEVRON_W
+            - 40.0)
+            .clamp(150.0, 260.0);
+        let row_w = GROUP_CHEVRON_W + name_w + type_total + GROUP_UNKNOWN_W + GROUP_PATCH_W
+            + GROUP_CELL_GAP * (GROUP_COLUMNS.len() as f32 + 4.0);
 
-        let mut preview_request = None;
-        let mut assign = None;
-        let mut open_patch = None;
-        let mut select_file: Option<String> = None;
+        let mut actions = GroupActions::default();
         ScrollArea::both()
             .id_salt("group_table")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                Grid::new("groups_grid")
-                    .num_columns(GROUP_COLUMNS.len() + 3)
-                    .spacing([2.0, 3.0])
-                    .min_row_height(GROUP_ROW_H)
-                    .show(ui, |ui| {
-                        // Header as the grid's first row → columns are aligned
-                        // with the rows by construction (deviation: the header
-                        // scrolls with the rows — the pre-approved fallback).
-                        fixed_cell(ui, name_w, GROUP_ROW_H, egui::Align::LEFT, |ui| {
-                            ui.strong(t.group_col);
+                ui.spacing_mut().item_spacing = egui::vec2(GROUP_CELL_GAP, 3.0);
+                // Header row.
+                ui.horizontal(|ui| {
+                    fixed_cell(ui, GROUP_CHEVRON_W, GROUP_ROW_H, egui::Align::LEFT, |_| {});
+                    fixed_cell(ui, name_w, GROUP_ROW_H, egui::Align::LEFT, |ui| {
+                        theme::section_label(ui, t.group_col);
+                    });
+                    for (_, label) in GROUP_COLUMNS {
+                        fixed_cell(ui, GROUP_CELL_W, GROUP_ROW_H, egui::Align::Center, |ui| {
+                            ui.label(RichText::new(label).size(10.0).color(theme::MUTED));
                         });
-                        for (_, label) in GROUP_COLUMNS {
-                            fixed_cell(ui, GROUP_CELL_W, GROUP_ROW_H, egui::Align::Center, |ui| {
-                                ui.label(RichText::new(label).small().strong());
+                    }
+                    fixed_cell(ui, GROUP_UNKNOWN_W, GROUP_ROW_H, egui::Align::LEFT, |ui| {
+                        theme::section_label(ui, t.unassigned_col);
+                    });
+                    fixed_cell(ui, GROUP_PATCH_W, GROUP_ROW_H, egui::Align::Center, |ui| {
+                        theme::section_label(ui, t.patch_col);
+                    });
+                });
+                for &index in &visible {
+                    let open = self.texture.selected_group == Some(index);
+                    self.group_row(ui, t, &groups[index], index, open, name_w, row_w, &mut actions);
+                    if open {
+                        self.group_drawer(ui, t, &groups[index], index, row_w, &mut actions);
+                    }
+                }
+            });
+        self.apply_group_actions(ui.ctx(), &groups, actions);
+    }
+
+    /// One collapsed accordion row (the classic groups-table row). Clicking
+    /// anywhere that is not a widget toggles the group's drawer.
+    #[allow(clippy::too_many_arguments)]
+    fn group_row(
+        &self,
+        ui: &mut egui::Ui,
+        t: &'static Strings,
+        group: &ScanGroup,
+        index: usize,
+        open: bool,
+        name_w: f32,
+        row_w: f32,
+        actions: &mut GroupActions,
+    ) {
+        let has_unknown = !group.unknown.is_empty();
+        let was_unknown = self.texture.ever_unknown.contains(&group.key);
+        // A renamed group gets a second line with its original (scanned) name.
+        let original = original_group_name(group);
+        let renamed = original != group.base_name;
+        let row_h = if renamed { GROUP_ROW_H + 14.0 } else { GROUP_ROW_H };
+        // Allocate the whole row first so cell widgets (added later) win clicks.
+        let (row_rect, row) = ui.allocate_exact_size(egui::vec2(row_w, row_h), Sense::click());
+        let row_fill = match (open, has_unknown, row.hovered()) {
+            (true, _, _) => theme::ACCENT_WEAK,
+            (false, true, _) => theme::WARN_WEAK,
+            (false, false, true) => theme::PANEL2,
+            (false, false, false) => Color32::TRANSPARENT,
+        };
+        let radius = if open {
+            egui::CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }
+        } else {
+            egui::CornerRadius::same(6)
+        };
+        ui.painter().rect_filled(row_rect, radius, row_fill);
+        if row.clicked() {
+            actions.toggle = Some(index);
+        }
+        let mut cells = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(row_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        let ui = &mut cells;
+        fixed_cell(ui, GROUP_CHEVRON_W, GROUP_ROW_H, egui::Align::Center, |ui| {
+            let chevron = if open { "\u{23F7}" } else { "\u{23F5}" };
+            ui.label(RichText::new(chevron).size(11.0).color(theme::MUTED2));
+        });
+        fixed_cell(ui, name_w, row_h, egui::Align::LEFT, |ui| {
+            let color = if open { theme::ACCENT_INK } else { theme::INK_SOFT };
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let name = ui.add(
+                    egui::Label::new(RichText::new(&group.base_name).strong().color(color))
+                        .truncate()
+                        .selectable(false),
+                );
+                if renamed {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("\u{2190} {original}")).size(11.0).color(theme::MUTED),
+                        )
+                        .truncate()
+                        .selectable(false),
+                    );
+                    name.on_hover_text(format!("{} \u{2192} {}", original, group.base_name));
+                }
+            });
+        });
+        for (source_type, _) in GROUP_COLUMNS {
+            fixed_cell(ui, GROUP_CELL_W, GROUP_ROW_H, egui::Align::Center, |ui| {
+                let entry = group.slots.get(source_type);
+                let sense = if entry.is_some() { Sense::click() } else { Sense::hover() };
+                let (rect, response) = ui.allocate_exact_size([13.0, 13.0].into(), sense);
+                let color = if entry.is_some() { theme::OK } else { theme::SLOT_EMPTY };
+                ui.painter().rect_filled(rect, 3.0, color);
+                if let Some(entry) = entry {
+                    if response.on_hover_text(source_type).clicked() {
+                        actions.show = Some((index, entry.path.clone(), source_type.to_owned()));
+                    }
+                }
+            });
+        }
+        fixed_cell(ui, GROUP_UNKNOWN_W, GROUP_ROW_H, egui::Align::LEFT, |ui| {
+            if has_unknown {
+                let mut pick = String::new();
+                ComboBox::from_id_salt(("assign", index))
+                    .width(GROUP_UNKNOWN_W - 10.0)
+                    .selected_text(
+                        RichText::new(fill(t.assign_combo, &[&group.unknown.len().to_string()]))
+                            .color(theme::WARN),
+                    )
+                    .show_ui(ui, |ui| {
+                        for source_type in ASSIGNABLE_SOURCE_TYPES {
+                            let occupied = group.slots.contains_key(source_type);
+                            ui.add_enabled_ui(!occupied, |ui| {
+                                ui.selectable_value(&mut pick, source_type.to_owned(), source_type)
+                                    .on_disabled_hover_text(t.def19_hover);
                             });
                         }
-                        fixed_cell(ui, GROUP_UNKNOWN_W, GROUP_ROW_H, egui::Align::LEFT, |ui| {
-                            ui.strong(t.unassigned_col);
-                        });
-                        fixed_cell(ui, GROUP_PATCH_W, GROUP_ROW_H, egui::Align::Center, |ui| {
-                            ui.strong(t.patch_col).on_hover_text(t.patch_col_hover);
-                        });
-                        ui.end_row();
+                    });
+                if !pick.is_empty() {
+                    actions.assign = Some((index, pick));
+                }
+            } else if was_unknown {
+                ui.colored_label(theme::OK, t.assigned_check);
+            } else {
+                ui.label(RichText::new("—").color(theme::MUTED2));
+            }
+        });
+        fixed_cell(ui, GROUP_PATCH_W, GROUP_ROW_H, egui::Align::Center, |ui| {
+            if group.routing.is_empty() {
+                ui.label(RichText::new("—").color(theme::MUTED2));
+            } else {
+                let lines = group
+                    .routing
+                    .iter()
+                    .map(|(slot, route)| format!("{} ← {route}", slot.key()))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ui.colored_label(theme::ACCENT_INK, group.routing.len().to_string())
+                    .on_hover_text(lines);
+            }
+        });
+    }
 
-                        for &index in &visible {
-                            let group = &groups[index];
-                            let selected = self.texture.selected_group == Some(index);
-                            let has_unknown = !group.unknown.is_empty();
-                            let was_unknown = self.texture.ever_unknown.contains(&group.key);
-                            let row_fill = match (selected, has_unknown) {
-                                (true, true) => Color32::from_rgba_unmultiplied(225, 155, 45, 90),
-                                (false, true) => Color32::from_rgba_unmultiplied(220, 150, 40, 45),
-                                (true, false) => Color32::from_rgba_unmultiplied(90, 140, 230, 65),
-                                (false, false) => Color32::TRANSPARENT,
-                            };
-                            // Reserve a shape slot before the cells so the row
-                            // background paints behind them; fill it once the
-                            // full-row rect is known (paints the row, not cells).
-                            let bg = ui.painter().add(egui::Shape::Noop);
-                            let mut row_rect = egui::Rect::NOTHING;
+    /// The expanded group's drawer: map thumbnails (max six per row) on the
+    /// left, the clicked texture large on the right, rename + patch below the
+    /// thumbnails. Clicking empty drawer space collapses it.
+    fn group_drawer(
+        &mut self,
+        ui: &mut egui::Ui,
+        t: &'static Strings,
+        group: &ScanGroup,
+        index: usize,
+        row_w: f32,
+        actions: &mut GroupActions,
+    ) {
+        let entries = drawer_entries(group);
+        // Start decoding thumbnails we do not have yet.
+        for (path, _) in &entries {
+            let path = PathBuf::from(path);
+            if !self.texture.thumbs.contains_key(&path) {
+                self.texture.thumbs.insert(path.clone(), Thumb::Loading(worker::start_preview(path)));
+            }
+        }
+        if self.texture.rename.as_ref().map(|(key, _)| key) != Some(&group.key) {
+            self.texture.rename = Some((group.key.clone(), group.base_name.clone()));
+        }
 
-                            row_rect = row_rect.union(fixed_cell(
-                                ui,
-                                name_w,
-                                GROUP_ROW_H,
-                                egui::Align::LEFT,
-                                |ui| {
-                                    let label =
-                                        egui::Label::new(RichText::new(&group.base_name).strong())
-                                            .truncate()
-                                            .sense(Sense::click());
-                                    let name = ui
-                                        .add(label)
-                                        .on_hover_text(format!("{}\n{}", group.base_name, t.patch_col_hover));
-                                    if name.clicked() {
-                                        self.texture.selected_group = Some(index);
-                                        preview_request = first_group_entry(group).map(|entry| {
-                                            (PathBuf::from(&entry.path), entry.source_type.clone())
-                                        });
-                                    }
-                                },
-                            ));
-                            for (source_type, _) in GROUP_COLUMNS {
-                                row_rect = row_rect.union(fixed_cell(
-                                    ui,
-                                    GROUP_CELL_W,
-                                    GROUP_ROW_H,
-                                    egui::Align::Center,
-                                    |ui| {
-                                        let entry = group.slots.get(source_type);
-                                        let sense = if entry.is_some() {
-                                            Sense::click()
-                                        } else {
-                                            Sense::hover()
-                                        };
-                                        let (rect, response) =
-                                            ui.allocate_exact_size([14.0, 14.0].into(), sense);
-                                        let color = if entry.is_some() {
-                                            Color32::from_rgb(80, 170, 100)
-                                        } else {
-                                            Color32::from_rgba_unmultiplied(130, 130, 135, 70)
-                                        };
-                                        ui.painter().rect_filled(rect, 3.0, color);
-                                        if let Some(entry) = entry {
-                                            if response.on_hover_text(source_type).clicked() {
-                                                self.texture.selected_group = Some(index);
-                                                select_file = Some(entry.path.clone());
-                                                preview_request = Some((
-                                                    PathBuf::from(&entry.path),
-                                                    source_type.to_owned(),
-                                                ));
-                                            }
-                                        }
-                                    },
-                                ));
-                            }
-                            row_rect = row_rect.union(fixed_cell(
-                                ui,
-                                GROUP_UNKNOWN_W,
-                                GROUP_ROW_H,
-                                egui::Align::LEFT,
-                                |ui| {
-                                    if has_unknown {
-                                        let mut pick = String::new();
-                                        ComboBox::from_id_salt(("assign", index))
-                                            .width(GROUP_UNKNOWN_W - 10.0)
-                                            .selected_text(
-                                                RichText::new(fill(
-                                                    t.assign_combo,
-                                                    &[&group.unknown.len().to_string()],
-                                                ))
-                                                .color(Color32::from_rgb(200, 130, 40)),
-                                            )
-                                            .show_ui(ui, |ui| {
-                                                for source_type in ASSIGNABLE_SOURCE_TYPES {
-                                                    let occupied =
-                                                        group.slots.contains_key(source_type);
-                                                    ui.add_enabled_ui(!occupied, |ui| {
-                                                        ui.selectable_value(
-                                                            &mut pick,
-                                                            source_type.to_owned(),
-                                                            source_type,
-                                                        )
-                                                        .on_disabled_hover_text(t.def19_hover);
-                                                    });
-                                                }
-                                            });
-                                        if !pick.is_empty() {
-                                            assign = Some((index, pick));
-                                        }
-                                    } else if was_unknown {
-                                        ui.colored_label(Color32::from_rgb(70, 165, 95), t.assigned_check);
-                                    } else {
-                                        ui.weak("—");
-                                    }
-                                },
-                            ));
-                            row_rect = row_rect.union(fixed_cell(
-                                ui,
-                                GROUP_PATCH_W,
-                                GROUP_ROW_H,
-                                egui::Align::Center,
-                                |ui| {
-                                    if group.routing.is_empty() {
-                                        ui.weak("—");
-                                    } else {
-                                        let lines = group
-                                            .routing
-                                            .iter()
-                                            .map(|(slot, route)| format!("{} ← {route}", slot.key()))
-                                            .collect::<Vec<_>>()
-                                            .join("\n");
-                                        ui.colored_label(
-                                            Color32::from_rgb(230, 190, 60),
-                                            group.routing.len().to_string(),
-                                        )
-                                        .on_hover_text(lines);
-                                    }
-                                },
-                            ));
+        let rows = entries.len().div_ceil(DRAWER_PER_ROW).max(1) as f32;
+        let thumbs_h = rows * (DRAWER_THUMB + DRAWER_LABEL_H + 8.0);
+        let controls_h = 2.0 * (ui.spacing().interact_size.y + 8.0) + 20.0;
+        let preview = DRAWER_PREVIEW;
+        let body_h = (thumbs_h + controls_h).max(preview + 22.0) + 2.0 * DRAWER_PAD;
+        let (body_rect, body) = ui.allocate_exact_size(egui::vec2(row_w, body_h), Sense::click());
+        ui.painter().rect(
+            body_rect,
+            egui::CornerRadius { nw: 0, ne: 0, sw: 6, se: 6 },
+            theme::PANEL,
+            Stroke::new(1.0, theme::ACCENT_LINE),
+            egui::StrokeKind::Inside,
+        );
+        if body.clicked() {
+            actions.toggle = Some(index);
+        }
+        let inner = body_rect.shrink(DRAWER_PAD);
+        let mut content = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(inner)
+                .layout(egui::Layout::left_to_right(egui::Align::Min)),
+        );
+        let ui = &mut content;
+        let shown = self.preview.requested_path.clone().or_else(|| self.preview.loaded_path.clone());
 
-                            ui.end_row();
-
-                            // T-019: a double-click anywhere on the highlighted
-                            // row opens the patch window (not only on the name).
-                            // `rect_contains_pointer` respects clipping and any
-                            // window on top, so clicks inside the patch window
-                            // never reach the table underneath.
-                            let row_hit = row_rect.expand2(egui::vec2(2.0, 2.0));
-                            if !group.slots.is_empty()
-                                && row_rect.is_finite()
-                                && ui.input(|input| {
-                                    input.pointer.button_double_clicked(egui::PointerButton::Primary)
-                                })
-                                && ui.rect_contains_pointer(row_hit)
-                            {
-                                open_patch = Some(index);
-                            }
-
-                            if row_fill != Color32::TRANSPARENT && row_rect.is_finite() {
-                                let rect = row_rect.expand2(egui::vec2(2.0, 2.0));
-                                ui.painter()
-                                    .set(bg, egui::Shape::rect_filled(rect, 3.0, row_fill));
+        // Left: thumbnails + controls.
+        let left_w = DRAWER_PER_ROW as f32 * (DRAWER_THUMB + 8.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(left_w, inner.height()),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                for chunk in entries.chunks(DRAWER_PER_ROW) {
+                    ui.horizontal(|ui| {
+                        for (path, source_type) in chunk {
+                            let selected = shown.as_deref() == Some(Path::new(path));
+                            if self.drawer_thumb(ui, path, source_type, selected).clicked() {
+                                actions.show = Some((index, path.clone(), source_type.clone()));
                             }
                         }
                     });
-            });
-        if let Some((path, source_type)) = preview_request {
-            self.request_preview(path, source_type);
+                }
+                ui.add_space(4.0);
+                let original = original_group_name(group);
+                if original != group.base_name {
+                    ui.label(
+                        RichText::new(fill(t.original_name_label, &[original]))
+                            .size(11.5)
+                            .color(theme::MUTED),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(t.group_name_label).color(theme::MUTED));
+                    let mut submit = false;
+                    if let Some((_, name)) = self.texture.rename.as_mut() {
+                        let field = ui.add(TextEdit::singleline(name).desired_width(220.0));
+                        submit = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    }
+                    let changed = self
+                        .texture
+                        .rename
+                        .as_ref()
+                        .is_some_and(|(_, name)| name.trim() != group.base_name);
+                    if ui.add_enabled(changed, egui::Button::new(t.rename_btn)).clicked() || (submit && changed) {
+                        if let Some((_, name)) = &self.texture.rename {
+                            actions.rename = Some((index, name.clone()));
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!group.slots.is_empty(), egui::Button::new(t.open_patch_window))
+                        .on_hover_text(t.patch_col_hover)
+                        .clicked()
+                    {
+                        actions.patch = Some(index);
+                    }
+                    ui.label(RichText::new(t.collapse_hint).size(11.0).color(theme::MUTED2));
+                });
+            },
+        );
+
+        // Right: large preview of the clicked thumbnail.
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), inner.height()),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                let size = egui::vec2(ui.available_width(), preview);
+                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                ui.painter().rect_filled(rect, 8.0, theme::BG);
+                if let Some(texture) = &self.preview.texture {
+                    let source = texture.size_vec2();
+                    let scale = (rect.width() / source.x).min(rect.height() / source.y).min(1.0);
+                    let image_rect = egui::Rect::from_center_size(rect.center(), source * scale);
+                    ui.painter().image(
+                        texture.id(),
+                        image_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                } else if let Some(error) = &self.preview.error {
+                    ui.painter().text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        fill(t.preview_unavailable, &[error]),
+                        egui::FontId::proportional(12.0),
+                        theme::HAZARD,
+                    );
+                } else if self.preview.receiver.is_some() {
+                    ui.put(rect, egui::Spinner::new());
+                }
+                let caption = match (&shown, self.preview.dimensions) {
+                    (Some(path), Some((width, height))) => format!(
+                        "{} · {} · {width} × {height}",
+                        path.file_name().and_then(|name| name.to_str()).unwrap_or_default(),
+                        self.preview.source_type
+                    ),
+                    (Some(path), None) => path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or_default()
+                        .to_owned(),
+                    _ => t.select_group_preview.to_owned(),
+                };
+                ui.add(egui::Label::new(RichText::new(caption).size(11.0).color(theme::MUTED)).truncate());
+            },
+        );
+    }
+
+    /// One clickable thumbnail tile in the drawer.
+    fn drawer_thumb(&self, ui: &mut egui::Ui, path: &str, source_type: &str, selected: bool) -> egui::Response {
+        let size = egui::vec2(DRAWER_THUMB, DRAWER_THUMB + DRAWER_LABEL_H);
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        let unknown = source_type == "unknown";
+        let stroke = if selected {
+            Stroke::new(2.0, theme::ACCENT)
+        } else if unknown {
+            Stroke::new(1.0, theme::WARN_LINE)
+        } else if response.hovered() {
+            Stroke::new(1.0, theme::BORDER_STRONG)
+        } else {
+            Stroke::new(1.0, theme::BORDER)
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, 6.0, theme::PANEL2);
+        let image_rect = egui::Rect::from_min_size(rect.min, egui::vec2(DRAWER_THUMB, DRAWER_THUMB)).shrink(3.0);
+        match self.texture.thumbs.get(Path::new(path)) {
+            Some(Thumb::Ready(texture)) => {
+                let source = texture.size_vec2();
+                let scale = (image_rect.width() / source.x).min(image_rect.height() / source.y);
+                let fitted = egui::Rect::from_center_size(image_rect.center(), source * scale);
+                painter.image(
+                    texture.id(),
+                    fitted,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+            Some(Thumb::Failed) => {
+                painter.text(image_rect.center(), Align2::CENTER_CENTER, "?", egui::FontId::proportional(18.0), theme::HAZARD);
+            }
+            _ => {
+                painter.rect_filled(image_rect, 4.0, theme::PANEL3);
+            }
         }
-        if let Some((index, source_type)) = assign {
+        let label = GROUP_COLUMNS
+            .iter()
+            .find(|(key, _)| *key == source_type)
+            .map_or(source_type, |(_, label)| *label);
+        painter.text(
+            egui::pos2(rect.left() + 6.0, rect.bottom() - DRAWER_LABEL_H / 2.0),
+            Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(11.0),
+            if unknown { theme::WARN } else if selected { theme::ACCENT_INK } else { theme::INK_SOFT },
+        );
+        painter.rect_stroke(rect, 6.0, stroke, egui::StrokeKind::Inside);
+        response.on_hover_text(path)
+    }
+
+    /// Apply what the accordion asked for after drawing (no borrow of groups).
+    fn apply_group_actions(&mut self, context: &egui::Context, groups: &[ScanGroup], actions: GroupActions) {
+        if let Some(index) = actions.toggle {
+            if self.texture.selected_group == Some(index) {
+                self.texture.selected_group = None;
+            } else {
+                self.open_group(index, groups);
+            }
+        }
+        if let Some((index, path, source_type)) = actions.show {
+            if self.texture.selected_group != Some(index) {
+                self.open_group(index, groups);
+            }
+            self.select_imported_file(&path);
+            self.request_preview(PathBuf::from(&path), source_type);
+            // The texture list (left panel) was already drawn this frame.
+            context.request_repaint();
+        }
+        if let Some((index, source_type)) = actions.assign {
             self.assign_group_unknown(index, &source_type);
         }
-        if let Some(path) = select_file {
-            self.select_imported_file(&path);
-            // The texture list (left panel) was already drawn this frame.
-            ui.ctx().request_repaint();
+        if let Some((index, name)) = actions.rename {
+            if let Some(document) = self.texture.document.as_mut() {
+                self.status = match document.rename_group(index, &name) {
+                    Ok(()) => fill(self.t().renamed_status, &[name.trim()]),
+                    Err(error) => error,
+                };
+                self.texture.rename = None;
+            }
         }
-        if let Some(index) = open_patch {
-            self.texture.selected_group = Some(index);
-            self.texture.patch_window = Some(PatchWindow::open(ui.ctx(), &groups[index]));
+        if let Some(index) = actions.patch {
+            self.texture.patch_window = Some(PatchWindow::open(context, &groups[index]));
+        }
+    }
+
+    /// Expand group `index`: drop the previous drawer's thumbnails and show
+    /// its first texture large.
+    fn open_group(&mut self, index: usize, groups: &[ScanGroup]) {
+        self.texture.selected_group = Some(index);
+        self.texture.thumbs.clear();
+        self.texture.rename = None;
+        // Show the first drawer tile (Color first, like the table columns).
+        if let Some((path, source_type)) = groups.get(index).and_then(|group| drawer_entries(group).into_iter().next()) {
+            self.request_preview(PathBuf::from(path), source_type);
         }
     }
 
@@ -3677,6 +3927,7 @@ impl eframe::App for WorkflowApp {
             self.receive_paths(paths);
         }
         self.poll_workers(context);
+        self.poll_thumbs(context);
         self.top_bar(context);
         self.status_bar(context);
         self.left_panel(context);
@@ -3742,7 +3993,8 @@ impl WorkflowApp {
         context.request_repaint();
         let busy = self.texture.scan_receiver.is_some()
             || !self.model.load_receivers.is_empty()
-            || self.preview.receiver.is_some();
+            || self.preview.receiver.is_some()
+            || self.texture.thumbs.values().any(|thumb| matches!(thumb, Thumb::Loading(_)));
         if busy || hook.requested {
             return;
         }
@@ -3756,11 +4008,21 @@ impl WorkflowApp {
                     }
                 }
                 view => {
-                    if let Some(name) = view.strip_prefix("group:") {
+                    // `group:<name>` expands a group; `group:<name>=<new>` also renames it.
+                    if let Some(spec) = view.strip_prefix("group:") {
+                        let (name, rename) = spec.split_once('=').unwrap_or((spec, ""));
                         self.tab = WorkflowTab::Textures;
-                        self.texture.selected_group = self.texture.document.as_ref().and_then(|document| {
+                        let index = self.texture.document.as_ref().and_then(|document| {
                             document.scan().groups.iter().position(|group| group.base_name == name)
                         });
+                        if let (Some(index), Some(document)) = (index, self.texture.document.as_mut()) {
+                            if !rename.is_empty() {
+                                let _ = document.rename_group(index, rename);
+                            }
+                            let groups = document.scan().groups.clone();
+                            self.texture.review_only = false;
+                            self.open_group(index, &groups);
+                        }
                     }
                 }
             }
@@ -3825,6 +4087,49 @@ fn fixed_cell(
     })
     .response
     .rect
+}
+
+/// What one frame of the group accordion asked for; applied after drawing.
+#[derive(Default)]
+struct GroupActions {
+    toggle: Option<usize>,
+    /// (group, texture path, source type) to show large.
+    show: Option<(usize, String, String)>,
+    assign: Option<(usize, String)>,
+    rename: Option<(usize, String)>,
+    patch: Option<usize>,
+}
+
+/// The group's scanned (pre-rename) name: every entry keeps the base name it
+/// was grouped under, so this survives renames and re-scans.
+fn original_group_name(group: &ScanGroup) -> &str {
+    group
+        .slots
+        .values()
+        .chain(group.unknown.iter())
+        .map(|entry| entry.base_name.as_str())
+        .next()
+        .unwrap_or(&group.base_name)
+}
+
+/// A group's textures for the drawer: slots in table-column order, then any
+/// other slot types, then unknowns.
+fn drawer_entries(group: &ScanGroup) -> Vec<(String, String)> {
+    let mut entries = Vec::new();
+    for (source_type, _) in GROUP_COLUMNS {
+        if let Some(entry) = group.slots.get(source_type) {
+            entries.push((entry.path.clone(), source_type.to_owned()));
+        }
+    }
+    for (source_type, entry) in &group.slots {
+        if !GROUP_COLUMNS.iter().any(|(key, _)| key == source_type) {
+            entries.push((entry.path.clone(), source_type.clone()));
+        }
+    }
+    for entry in &group.unknown {
+        entries.push((entry.path.clone(), "unknown".to_owned()));
+    }
+    entries
 }
 
 /// Comparable form of a Windows path: no `\\?\` prefix, backslashes,

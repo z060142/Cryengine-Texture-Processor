@@ -403,6 +403,10 @@ pub struct Strings {
     pub nav_models: &'static str,
     pub open_patch_window: &'static str,
     pub collapse_hint: &'static str,
+    pub original_name_label: &'static str,
+    pub group_name_label: &'static str,
+    pub rename_btn: &'static str,
+    pub renamed_status: &'static str,
 }
 
 /// English — MUST reproduce the current literals verbatim (English mode is
@@ -586,7 +590,7 @@ pub const EN: Strings = Strings {
     assigned_check: "✓ Assigned",
     assigned_status: "Assigned `{}` in `{}`.",
     patch_col: "Patch",
-    patch_col_hover: "Double-click a group name to open its patch window.",
+    patch_col_hover: "Open this group's patch window (output channel routing).",
     patch_window_title: "Patch — {}",
     patch_help: "Drag from a source port to an output port. Right-click an output port to restore its default or turn it off.",
     patch_sources_heading: "Sources",
@@ -718,6 +722,10 @@ pub const EN: Strings = Strings {
     nav_models: "Models",
     open_patch_window: "Open Patch Window…",
     collapse_hint: "Click an empty area to collapse",
+    original_name_label: "Original name: {}",
+    group_name_label: "Output name",
+    rename_btn: "Rename",
+    renamed_status: "Output name set to “{}”. The original name stays visible.",
 };
 
 /// Simplified Chinese. Technical terms stay verbatim per T-018 policy.
@@ -898,7 +906,7 @@ pub const ZH_CN: Strings = Strings {
     assigned_check: "✓ 已指定",
     assigned_status: "已在 `{}` 中指定 `{}`。",
     patch_col: "Patch",
-    patch_col_hover: "双击组名打开 patch 窗口。",
+    patch_col_hover: "打开此组的 patch 窗口（输出通道路由）。",
     patch_window_title: "Patch — {}",
     patch_help: "从来源接口拖到输出接口即可接线。右键输出接口可还原默认或设为不输出。",
     patch_sources_heading: "来源",
@@ -1028,6 +1036,10 @@ pub const ZH_CN: Strings = Strings {
     nav_models: "模型",
     open_patch_window: "打开 Patch 窗口…",
     collapse_hint: "点击空白处收起",
+    original_name_label: "原名：{}",
+    group_name_label: "输出名称",
+    rename_btn: "重命名",
+    renamed_status: "输出名称已设为“{}”。原名仍会显示。",
 };
 
 #[cfg(test)]
