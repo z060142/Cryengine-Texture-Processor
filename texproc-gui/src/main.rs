@@ -2214,21 +2214,17 @@ impl WorkflowApp {
                             badge(
                                 ui,
                                 fill(t.badge_mat, &[&entry.review.material_slots.len().to_string()]),
-                                Color32::from_rgb(70, 110, 190),
+                                theme::ACCENT_INK,
                             );
                             badge(
                                 ui,
                                 fill(t.badge_diag, &[&diagnostics.to_string()]),
-                                if diagnostics > 0 {
-                                    Color32::from_rgb(200, 130, 40)
-                                } else {
-                                    Color32::from_rgb(110, 110, 115)
-                                },
+                                if diagnostics > 0 { theme::WARN } else { theme::MUTED },
                             );
                             badge(
                                 ui,
                                 fill(t.badge_helper, &[&entry.helper_nodes.to_string()]),
-                                Color32::from_rgb(110, 110, 115),
+                                theme::MUTED,
                             );
                         });
                     }
@@ -2821,8 +2817,7 @@ impl WorkflowApp {
         if ui
             .add_enabled(
                 !processing && group_count > 0,
-                egui::Button::new(RichText::new(t.process_textures_btn).strong().size(18.0))
-                    .min_size([ui.available_width(), 42.0].into()),
+                action_button(t.process_textures_btn, self.tab == WorkflowTab::Textures, ui.available_width(), 42.0),
             )
             .clicked()
         {
@@ -2909,8 +2904,7 @@ impl WorkflowApp {
         if ui
             .add_enabled(
                 single_ok && !exporting,
-                egui::Button::new(RichText::new(t.export_ce_model_btn).strong().size(16.0))
-                    .min_size([ui.available_width(), 36.0].into()),
+                action_button(t.export_ce_model_btn, self.tab == WorkflowTab::Model, ui.available_width(), 36.0),
             )
             .on_hover_text(t.export_ce_model_hover)
             .clicked()
@@ -2921,8 +2915,7 @@ impl WorkflowApp {
         if ui
             .add_enabled(
                 !self.model.entries.is_empty() && !exporting,
-                egui::Button::new(RichText::new(t.export_all_btn).strong().size(16.0))
-                    .min_size([ui.available_width(), 34.0].into()),
+                action_button(t.export_all_btn, false, ui.available_width(), 34.0),
             )
             .on_hover_text(t.export_all_hover)
             .clicked()
@@ -3005,116 +2998,9 @@ impl WorkflowApp {
         egui::CentralPanel::default().show(context, |ui| match self.tab {
             // Texture page: the preview lives inside the expanded group drawer.
             WorkflowTab::Textures => self.groups_panel(ui),
-            WorkflowTab::Model => {
-                egui::TopBottomPanel::top("preview_pane")
-                    .resizable(true)
-                    .default_height(300.0)
-                    .min_height(150.0)
-                    .show_inside(ui, |ui| self.preview_panel(ui));
-                egui::CentralPanel::default().show_inside(ui, |ui| self.model_workspace(ui));
-            }
+            // The model page never requests texture previews, so no preview pane.
+            WorkflowTab::Model => self.model_workspace(ui),
         });
-    }
-
-    fn preview_panel(&mut self, ui: &mut egui::Ui) {
-        let t = self.t();
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.strong(t.preview_heading);
-            if let Some(path) = self
-                .preview
-                .loaded_path
-                .as_ref()
-                .or(self.preview.requested_path.as_ref())
-            {
-                ui.separator();
-                ui.label(
-                    path.file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or_default(),
-                );
-                if !self.preview.source_type.is_empty() {
-                    ui.separator();
-                    ui.weak(&self.preview.source_type);
-                }
-                if let Some((width, height)) = self.preview.dimensions {
-                    ui.separator();
-                    ui.weak(format!("{width} × {height}"));
-                }
-            }
-            if self.preview.receiver.is_some() {
-                ui.spinner();
-            }
-        });
-        // Map badges for the selected group (which slots are filled).
-        if self.tab == WorkflowTab::Textures {
-            if let Some(group) = self
-                .texture
-                .selected_group
-                .zip(self.texture.document.as_ref())
-                .and_then(|(index, document)| document.scan().groups.get(index))
-            {
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(&group.base_name);
-                    for source_type in ASSIGNABLE_SOURCE_TYPES {
-                        if group.slots.contains_key(source_type) {
-                            ui.label(
-                                RichText::new(source_type)
-                                    .small()
-                                    .color(Color32::WHITE)
-                                    .background_color(Color32::from_rgb(70, 110, 190)),
-                            );
-                        }
-                    }
-                    if !group.unknown.is_empty() {
-                        ui.label(
-                            RichText::new(fill(t.unknown_badge, &[&group.unknown.len().to_string()]))
-                                .small()
-                                .strong()
-                                .color(Color32::WHITE)
-                                .background_color(Color32::from_rgb(200, 130, 40)),
-                        );
-                    }
-                });
-            }
-        }
-        ui.add_space(4.0);
-        let available = egui::vec2(
-            ui.available_width(),
-            (ui.available_height() - 6.0).max(120.0),
-        );
-        if let Some(texture) = &self.preview.texture {
-            let source = texture.size_vec2();
-            let scale = (available.x / source.x)
-                .min(available.y / source.y)
-                .min(1.0);
-            ui.allocate_ui_with_layout(
-                available,
-                egui::Layout::centered_and_justified(egui::Direction::TopDown),
-                |ui| {
-                    ui.add(egui::Image::new(texture).fit_to_exact_size(source * scale));
-                },
-            );
-        } else if let Some(error) = &self.preview.error {
-            ui.allocate_ui_with_layout(
-                available,
-                egui::Layout::centered_and_justified(egui::Direction::TopDown),
-                |ui| {
-                    ui.label(
-                        RichText::new(fill(t.preview_unavailable, &[error]))
-                            .color(Color32::from_rgb(210, 90, 75)),
-                    );
-                },
-            );
-        } else {
-            ui.allocate_ui_with_layout(
-                available,
-                egui::Layout::centered_and_justified(egui::Direction::TopDown),
-                |ui| {
-                    ui.weak(t.select_group_preview);
-                },
-            );
-        }
     }
 
     fn groups_panel(&mut self, ui: &mut egui::Ui) {
@@ -4089,6 +3975,16 @@ fn fixed_cell(
     .rect
 }
 
+/// Bottom-bar action button; the active page's main action is accent-filled.
+fn action_button(text: &str, primary: bool, width: f32, height: f32) -> egui::Button<'static> {
+    if primary {
+        theme::primary_button(text, height).min_size(egui::vec2(width, height))
+    } else {
+        egui::Button::new(RichText::new(text.to_owned()).strong().size(14.0))
+            .min_size(egui::vec2(width, height))
+    }
+}
+
 /// What one frame of the group accordion asked for; applied after drawing.
 #[derive(Default)]
 struct GroupActions {
@@ -4162,8 +4058,9 @@ fn badge(ui: &mut egui::Ui, text: impl Into<String>, color: Color32) {
     ui.label(
         RichText::new(text.into())
             .small()
-            .color(Color32::WHITE)
-            .background_color(color),
+            .strong()
+            .color(color)
+            .background_color(color.linear_multiply(0.16)),
     );
 }
 

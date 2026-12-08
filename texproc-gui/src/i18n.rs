@@ -76,7 +76,6 @@ pub fn fill(template: &str, args: &[&str]) -> String {
 /// One `&'static str` per UI string. Parameterized entries hold a `{}` template.
 pub struct Strings {
     // top bar
-    pub subtitle: &'static str,
     pub models_loaded: &'static str,
     pub drop_hint: &'static str,
     // status bar / diagnostics chip
@@ -122,11 +121,7 @@ pub struct Strings {
     pub export_all_complete_heading: &'static str,
     pub succeeded_failed: &'static str,
     // tabs
-    pub tab_texture_import: &'static str,
-    pub tab_model_import: &'static str,
     // texture import panel
-    pub texture_import: &'static str,
-    pub texture_import_desc: &'static str,
     pub texture_path_hint: &'static str,
     pub add_files: &'static str,
     pub dlg_select_texture_files: &'static str,
@@ -141,7 +136,6 @@ pub struct Strings {
     pub imported_textures_count: &'static str,
     pub multi_select_hint: &'static str,
     // model import panel
-    pub model_import: &'static str,
     pub model_import_desc: &'static str,
     pub fbx_path_hint: &'static str,
     pub add_fbx: &'static str,
@@ -175,7 +169,6 @@ pub struct Strings {
     pub scene_origin: &'static str,
     // right panel
     pub language_label: &'static str,
-    pub output_settings_heading: &'static str,
     pub save_settings_btn: &'static str,
     pub load_settings_btn: &'static str,
     // output directories
@@ -253,8 +246,6 @@ pub struct Strings {
     pub show_export_progress: &'static str,
     pub show_batch_progress: &'static str,
     // preview
-    pub preview_heading: &'static str,
-    pub unknown_badge: &'static str,
     pub preview_unavailable: &'static str,
     pub select_group_preview: &'static str,
     // groups panel
@@ -395,7 +386,6 @@ pub struct Strings {
     pub inspector_all_groups: &'static str,
     pub inspector_model: &'static str,
     pub inspector_conversion: &'static str,
-    pub inspector_dds: &'static str,
     pub rc_ready_hint: &'static str,
     pub rc_missing_hint: &'static str,
     pub model_settings_hint: &'static str,
@@ -412,7 +402,6 @@ pub struct Strings {
 /// English — MUST reproduce the current literals verbatim (English mode is
 /// bit-identical to the pre-i18n build). Do not rephrase.
 pub const EN: Strings = Strings {
-    subtitle: "Texture conversion workflow",
     models_loaded: "{} model(s) loaded",
     drop_hint: "Drop files or folders anywhere",
     diag_chip_some: "● {} diagnostics",
@@ -453,10 +442,6 @@ pub const EN: Strings = Strings {
     batch_done_failed: "{} done · {} failed",
     export_all_complete_heading: "Export All Complete",
     succeeded_failed: "{} succeeded · {} failed",
-    tab_texture_import: "Texture Import",
-    tab_model_import: "Model Import",
-    texture_import: "Texture Import",
-    texture_import_desc: "Add individual textures, a folder, or drop them here.",
     texture_path_hint: "Texture file or folder path",
     add_files: "Add Files…",
     dlg_select_texture_files: "Select Texture Files",
@@ -470,7 +455,6 @@ pub const EN: Strings = Strings {
     scanning: "Scanning…",
     imported_textures_count: "Imported Textures ({}) · {} selected",
     multi_select_hint: "Click, Ctrl+click, Shift+click to multi-select.",
-    model_import: "Model Import",
     model_import_desc: "Add FBX files. FBX conversion is an independent optional workflow.",
     fbx_path_hint: "FBX file path",
     add_fbx: "Add FBX…",
@@ -501,7 +485,6 @@ pub const EN: Strings = Strings {
     merge_all_nodes: "Merge all nodes",
     scene_origin: "Scene origin",
     language_label: "Language",
-    output_settings_heading: "Output Settings",
     save_settings_btn: "Save Settings",
     load_settings_btn: "Load Settings",
     texture_output_dir: "Texture Output Directory",
@@ -573,8 +556,6 @@ pub const EN: Strings = Strings {
     export_all_hover: "Export every loaded model in sequence",
     show_export_progress: "Show export progress",
     show_batch_progress: "Show batch progress",
-    preview_heading: "Preview",
-    unknown_badge: "{} unknown",
     preview_unavailable: "Preview unavailable: {}",
     select_group_preview: "Select a group to preview",
     groups_empty: "Detected groups will appear here after textures are imported.",
@@ -714,7 +695,6 @@ pub const EN: Strings = Strings {
     inspector_all_groups: "All groups",
     inspector_model: "Model",
     inspector_conversion: "Conversion",
-    inspector_dds: "DDS",
     rc_ready_hint: "RC ready · set in Settings",
     rc_missing_hint: "RC not found · set it in Settings",
     model_settings_hint: "Manifest, overrides and the RC path are in Settings.",
@@ -730,7 +710,6 @@ pub const EN: Strings = Strings {
 
 /// Simplified Chinese. Technical terms stay verbatim per T-018 policy.
 pub const ZH_CN: Strings = Strings {
-    subtitle: "贴图转换工作流",
     models_loaded: "已加载 {} 个模型",
     drop_hint: "可将文件或文件夹拖入任意位置",
     diag_chip_some: "● {} 条诊断",
@@ -771,10 +750,6 @@ pub const ZH_CN: Strings = Strings {
     batch_done_failed: "{} 完成 · {} 失败",
     export_all_complete_heading: "全部导出完成",
     succeeded_failed: "{} 成功 · {} 失败",
-    tab_texture_import: "贴图导入",
-    tab_model_import: "模型导入",
-    texture_import: "贴图导入",
-    texture_import_desc: "添加单个贴图、文件夹，或直接拖放到这里。",
     texture_path_hint: "贴图文件或文件夹路径",
     add_files: "添加文件…",
     dlg_select_texture_files: "选择贴图文件",
@@ -788,7 +763,6 @@ pub const ZH_CN: Strings = Strings {
     scanning: "扫描中…",
     imported_textures_count: "已导入贴图（{}）· 已选 {}",
     multi_select_hint: "单击、Ctrl+单击、Shift+单击进行多选。",
-    model_import: "模型导入",
     model_import_desc: "添加 FBX 文件。FBX 转换是独立的可选工作流。",
     fbx_path_hint: "FBX 文件路径",
     add_fbx: "添加 FBX…",
@@ -819,7 +793,6 @@ pub const ZH_CN: Strings = Strings {
     merge_all_nodes: "合并所有节点",
     scene_origin: "场景原点",
     language_label: "语言",
-    output_settings_heading: "输出设置",
     save_settings_btn: "保存设置",
     load_settings_btn: "加载设置",
     texture_output_dir: "贴图输出目录",
@@ -889,8 +862,6 @@ pub const ZH_CN: Strings = Strings {
     export_all_hover: "按顺序导出每个已加载的模型",
     show_export_progress: "显示导出进度",
     show_batch_progress: "显示批处理进度",
-    preview_heading: "预览",
-    unknown_badge: "{} 未识别",
     preview_unavailable: "无法预览：{}",
     select_group_preview: "选择一个组以预览",
     groups_empty: "导入贴图后，检测到的组会显示在这里。",
@@ -1028,7 +999,6 @@ pub const ZH_CN: Strings = Strings {
     inspector_all_groups: "全部组",
     inspector_model: "模型",
     inspector_conversion: "转换",
-    inspector_dds: "DDS",
     rc_ready_hint: "RC 就绪 · 在设置中修改",
     rc_missing_hint: "未找到 RC · 请在设置中指定",
     model_settings_hint: "Manifest、overrides 与 RC 路径在设置中。",
