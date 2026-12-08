@@ -5,6 +5,7 @@ mod i18n;
 mod patch_window;
 mod prefs;
 mod rc_batch;
+mod theme;
 mod worker;
 
 use std::{
@@ -165,6 +166,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |creation| {
             install_cjk_font(&creation.egui_ctx);
+            theme::apply(&creation.egui_ctx);
             Ok(Box::new(WorkflowApp::new(initial_paths)))
         }),
     )
@@ -178,10 +180,25 @@ const CJK_FONT_PATH: &str = r"C:\Windows\Fonts\msyh.ttc";
 /// unconditionally (it only adds fallback glyphs; English is unaffected). A
 /// missing/unreadable font file is a graceful no-op — never a panic.
 fn install_cjk_font(context: &egui::Context) {
-    if let Some(fonts) = load_cjk_fonts(Path::new(CJK_FONT_PATH)) {
-        context.set_fonts(fonts);
+    let mut fonts = load_cjk_fonts(Path::new(CJK_FONT_PATH)).unwrap_or_default();
+    // Redesign: Segoe UI as the primary UI face (same disk-load policy as the CJK
+    // font). egui's bundled fonts stay behind it for symbols/emoji, CJK last.
+    if let Ok(data) = fs::read(UI_FONT_PATH) {
+        fonts.font_data.insert(
+            "ui_font".to_owned(),
+            std::sync::Arc::new(egui::FontData::from_owned(data)),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .insert(0, "ui_font".to_owned());
     }
+    context.set_fonts(fonts);
 }
+
+/// Primary UI font, loaded from disk like the CJK fallback (missing = egui default).
+const UI_FONT_PATH: &str = r"C:\Windows\Fonts\segoeui.ttf";
 
 /// Build `FontDefinitions` with `path` appended as a fallback on both the
 /// proportional and monospace families. Returns `None` when the file cannot be
@@ -399,6 +416,11 @@ struct WorkflowApp {
     process_summary: Option<ProcessSummary>,
     process_modal_open: bool,
     show_diagnostics: bool,
+    /// Settings window (set-once options: language, folders, CE export, RC).
+    show_settings: bool,
+    /// Test hook: `TEXPROC_GUI_SCREENSHOT=<png>` saves one frame once loading
+    /// settles, then closes the window (verification without a visible desktop).
+    screenshot: Option<ScreenshotHook>,
     model: ModelState,
     status: String,
 }
@@ -418,6 +440,8 @@ impl WorkflowApp {
             process_summary: None,
             process_modal_open: false,
             show_diagnostics: false,
+            show_settings: false,
+            screenshot: ScreenshotHook::from_env(),
             model: ModelState::default(),
             status: String::new(),
         };
@@ -1451,22 +1475,40 @@ impl WorkflowApp {
 
     fn top_bar(&mut self, context: &egui::Context) {
         let t = self.t();
-        egui::TopBottomPanel::top("top_bar").show(context, |ui| {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.heading(APP_TITLE);
-                ui.separator();
-                ui.label(t.subtitle);
-                if !self.model.entries.is_empty() {
-                    ui.separator();
-                    ui.weak(fill(t.models_loaded, &[&self.model.entries.len().to_string()]));
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.weak(t.drop_hint);
+        egui::TopBottomPanel::top("top_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::PANEL2)
+                    .inner_margin(egui::Margin::symmetric(14, 7))
+                    .stroke(Stroke::new(1.0, theme::BORDER)),
+            )
+            .show(context, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(APP_TITLE).strong().size(14.0).color(theme::INK));
+                    ui.label(
+                        RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                            .size(11.5)
+                            .color(theme::MUTED2),
+                    );
+                    if !self.model.entries.is_empty() {
+                        ui.label(
+                            RichText::new(fill(
+                                t.models_loaded,
+                                &[&self.model.entries.len().to_string()],
+                            ))
+                            .size(11.5)
+                            .color(theme::MUTED2),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let label = format!("\u{2699} {}", t.settings_btn);
+                        if ui.selectable_label(self.show_settings, label).clicked() {
+                            self.show_settings = !self.show_settings;
+                        }
+                        ui.label(RichText::new(t.drop_hint).size(11.5).color(theme::MUTED));
+                    });
                 });
             });
-            ui.add_space(6.0);
-        });
     }
 
     fn status_bar(&mut self, context: &egui::Context) {
@@ -1884,47 +1926,92 @@ impl WorkflowApp {
     fn left_panel(&mut self, context: &egui::Context) {
         egui::SidePanel::left("imports")
             .resizable(true)
-            .default_width(320.0)
-            .min_width(270.0)
+            .default_width(300.0)
+            .min_width(260.0)
             .max_width(430.0)
             .show(context, |ui| {
                 let t = self.t();
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.tab, WorkflowTab::Textures, t.tab_texture_import);
-                    ui.selectable_value(&mut self.tab, WorkflowTab::Model, t.tab_model_import);
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(t.add_files).clicked() {
+                        match choose_files_multi(t.dlg_select_texture_files, IMAGE_FILTER) {
+                            Ok(files) if !files.is_empty() => self.add_texture_roots(files),
+                            Ok(_) => {}
+                            Err(error) => self.status = error,
+                        }
+                    }
+                    if ui.button(t.add_folder).clicked() {
+                        let initial = self.preferences.import_path.clone();
+                        if let Some(folder) =
+                            self.dialog_result(choose_folder(t.dlg_select_texture_folder, &initial))
+                        {
+                            self.add_texture_roots(vec![folder]);
+                        }
+                    }
+                    if ui.button(t.add_fbx).clicked() {
+                        match choose_files_multi(t.dlg_select_fbx_files, FBX_FILTER) {
+                            Ok(files) if !files.is_empty() => self.load_model_files(files),
+                            Ok(_) => {}
+                            Err(error) => self.status = error,
+                        }
+                    }
                 });
-                ui.separator();
-                match self.tab {
-                    WorkflowTab::Textures => self.texture_import_panel(ui),
-                    WorkflowTab::Model => self.model_import_panel(ui),
+                ui.add_space(4.0);
+                let texture_count = self.texture.files.len().to_string();
+                if self.nav_section_header(ui, t.nav_textures, &texture_count, WorkflowTab::Textures) {
+                    self.texture_import_panel(ui);
+                }
+                let model_count = self.model.entries.len().to_string();
+                if self.nav_section_header(ui, t.nav_models, &model_count, WorkflowTab::Model) {
+                    self.model_import_panel(ui);
                 }
             });
     }
 
+    /// Navigator section header. Clicking it switches the workspace; only the
+    /// active section is expanded. Returns whether this section is open.
+    fn nav_section_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        label: &str,
+        count: &str,
+        tab: WorkflowTab,
+    ) -> bool {
+        let open = self.tab == tab;
+        let (fill, ink) = if open {
+            (theme::ACCENT_WEAK, theme::ACCENT_INK)
+        } else {
+            (theme::PANEL2, theme::MUTED)
+        };
+        let text = format!("{} {}", if open { "\u{23F7}" } else { "\u{23F5}" }, label.to_uppercase());
+        let response = ui.add(
+            egui::Button::new(RichText::new(text).size(11.5).strong().color(ink))
+                .fill(fill)
+                .stroke(Stroke::NONE)
+                .min_size(egui::vec2(ui.available_width(), 30.0)),
+        );
+        ui.painter().text(
+            response.rect.right_center() - egui::vec2(10.0, 0.0),
+            Align2::RIGHT_CENTER,
+            count,
+            egui::FontId::proportional(11.5),
+            theme::MUTED2,
+        );
+        if response.clicked() {
+            self.tab = tab;
+        }
+        open
+    }
+
     fn texture_import_panel(&mut self, ui: &mut egui::Ui) {
         let t = self.t();
-        ui.heading(t.texture_import);
-        ui.label(t.texture_import_desc);
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         ui.add(
-            TextEdit::singleline(&mut self.preferences.import_path).hint_text(t.texture_path_hint),
+            TextEdit::singleline(&mut self.preferences.import_path)
+                .hint_text(t.texture_path_hint)
+                .desired_width(f32::INFINITY),
         );
         ui.horizontal_wrapped(|ui| {
-            if ui.button(t.add_files).clicked() {
-                match choose_files_multi(t.dlg_select_texture_files, IMAGE_FILTER) {
-                    Ok(files) if !files.is_empty() => self.add_texture_roots(files),
-                    Ok(_) => {}
-                    Err(error) => self.status = error,
-                }
-            }
-            if ui.button(t.add_folder).clicked() {
-                let initial = self.preferences.import_path.clone();
-                if let Some(folder) =
-                    self.dialog_result(choose_folder(t.dlg_select_texture_folder, &initial))
-                {
-                    self.add_texture_roots(vec![folder]);
-                }
-            }
             if ui.button(t.add_path).clicked() {
                 let paths = split_paths(&self.preferences.import_path)
                     .into_iter()
@@ -1972,7 +2059,7 @@ impl WorkflowApp {
             let mut clicked = None;
             ScrollArea::vertical()
                 .id_salt("imported_texture_list")
-                .max_height(ui.available_height() - 80.0)
+                .max_height(ui.available_height() - 60.0)
                 .show(ui, |ui| {
                     let scroll_to = self.texture.scroll_to_file.take();
                     for (index, path) in self.texture.files.iter().enumerate() {
@@ -2001,18 +2088,14 @@ impl WorkflowApp {
 
     fn model_import_panel(&mut self, ui: &mut egui::Ui) {
         let t = self.t();
-        ui.heading(t.model_import);
-        ui.label(t.model_import_desc);
-        ui.add_space(6.0);
-        ui.add(TextEdit::singleline(&mut self.preferences.model_path).hint_text(t.fbx_path_hint));
+        ui.add_space(4.0);
+        ui.label(RichText::new(t.model_import_desc).size(11.5).color(theme::MUTED2));
+        ui.add(
+            TextEdit::singleline(&mut self.preferences.model_path)
+                .hint_text(t.fbx_path_hint)
+                .desired_width(f32::INFINITY),
+        );
         ui.horizontal_wrapped(|ui| {
-            if ui.button(t.add_fbx).clicked() {
-                match choose_files_multi(t.dlg_select_fbx_files, FBX_FILTER) {
-                    Ok(files) if !files.is_empty() => self.load_model_files(files),
-                    Ok(_) => {}
-                    Err(error) => self.status = error,
-                }
-            }
             if ui.button(t.add_path).clicked() {
                 let paths = split_paths(&self.preferences.model_path)
                     .into_iter()
@@ -2061,7 +2144,7 @@ impl WorkflowApp {
             let mut clicked = None;
             ScrollArea::vertical()
                 .id_salt("model_list")
-                .max_height(230.0)
+                .max_height((ui.available_height() - 20.0).max(120.0))
                 .show(ui, |ui| {
                     for (index, entry) in self.model.entries.iter().enumerate() {
                         let name = entry
@@ -2112,19 +2195,9 @@ impl WorkflowApp {
                 );
             }
         });
-        ui.add_space(8.0);
-        if let Some(index) = self.selected_entry_index() {
-            self.model_summary(ui, index);
-            ui.add_space(8.0);
-            self.conversion_settings(ui, index);
-            ui.add_space(8.0);
-            if ui.button(t.resend_textures).clicked() {
-                self.ingest_entry_textures(index);
-            }
-        } else if self.model.entries.is_empty() {
+        if self.model.entries.is_empty() {
+            ui.add_space(6.0);
             ui.weak(t.no_models_loaded);
-        } else {
-            ui.weak(t.select_single_model);
         }
     }
 
@@ -2233,52 +2306,155 @@ impl WorkflowApp {
     }
 
     fn right_panel(&mut self, context: &egui::Context) {
-        egui::SidePanel::right("export_settings")
+        egui::SidePanel::right("inspector")
             .resizable(true)
-            .default_width(380.0)
-            .min_width(340.0)
-            .max_width(480.0)
+            .default_width(350.0)
+            .min_width(320.0)
+            .max_width(460.0)
             .show(context, |ui| {
-                // Action buttons stay pinned at the bottom; settings scroll above.
-                egui::TopBottomPanel::bottom("right_actions").show_inside(ui, |ui| {
-                    ui.add_space(6.0);
-                    self.right_actions(ui);
-                    ui.add_space(2.0);
-                });
+                // Batch actions stay pinned at the bottom; the inspector scrolls above.
+                egui::TopBottomPanel::bottom("right_actions")
+                    .frame(
+                        egui::Frame::new()
+                            .fill(theme::PANEL2)
+                            .inner_margin(egui::Margin::same(12))
+                            .stroke(Stroke::new(1.0, theme::BORDER)),
+                    )
+                    .show_inside(ui, |ui| self.right_actions(ui));
                 egui::CentralPanel::default().show_inside(ui, |ui| {
+                    let t = self.t();
+                    let scope = match self.tab {
+                        WorkflowTab::Textures => t.inspector_all_groups,
+                        WorkflowTab::Model => t.inspector_model,
+                    };
                     ui.add_space(4.0);
-                    ui.heading(self.t().output_settings_heading);
-                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(t.inspector_heading).color(theme::MUTED));
+                        ui.label(RichText::new(scope).strong().color(theme::INK));
+                    });
+                    ui.separator();
                     ScrollArea::vertical().show(ui, |ui| {
-                        self.language_selector(ui);
-                        ui.separator();
+                        // Output folders change per batch, so they stay in the main window.
+                        theme::section_label(ui, t.inspector_output);
                         self.output_directory_fields(ui);
                         ui.separator();
-                        self.common_settings(ui);
-                        self.advanced_settings(ui);
-                        ui.separator();
-                        self.model_export_inputs(ui);
-                        ui.separator();
-                        self.settings_file_inputs(ui);
+                        self.inspector_body(ui);
                     });
                 });
             });
+    }
+
+    fn inspector_body(&mut self, ui: &mut egui::Ui) {
+        let t = self.t();
+        match self.tab {
+            WorkflowTab::Textures => {
+                theme::section_label(ui, t.inspector_conversion);
+                self.common_settings(ui);
+                ui.add_space(4.0);
+                self.rc_status_line(ui);
+                ui.separator();
+                self.advanced_settings(ui);
+            }
+            WorkflowTab::Model => self.model_inspector(ui),
+        }
     }
 
     fn right_actions(&mut self, ui: &mut egui::Ui) {
         self.texture_actions(ui);
         ui.add_space(6.0);
         self.model_export_action(ui);
-        ui.separator();
+    }
+
+    /// One-line RC state in the inspector; the RC path itself lives in Settings.
+    fn rc_status_line(&mut self, ui: &mut egui::Ui) {
         let t = self.t();
-        ui.horizontal(|ui| {
-            if ui.button(t.save_settings_btn).clicked() {
-                self.save_settings();
+        let resolution = resolve_rc_path(&self.preferences.rc_path);
+        let (color, text) = if resolution.path.is_some() && !resolution.configured_invalid {
+            (theme::OK, t.rc_ready_hint)
+        } else {
+            (theme::WARN, t.rc_missing_hint)
+        };
+        if ui
+            .add(egui::Button::new(RichText::new(format!("\u{25CF} {text}")).size(11.5).color(color)).frame(false))
+            .clicked()
+        {
+            self.show_settings = true;
+        }
+    }
+
+    /// Inspector for the Model page: summary + conversion settings of the single
+    /// selected model (moved here from the import list).
+    fn model_inspector(&mut self, ui: &mut egui::Ui) {
+        let t = self.t();
+        if let Some(index) = self.selected_entry_index() {
+            self.model_summary(ui, index);
+            ui.add_space(8.0);
+            self.conversion_settings(ui, index);
+            ui.add_space(8.0);
+            if ui.button(t.resend_textures).clicked() {
+                self.ingest_entry_textures(index);
             }
-            if ui.button(t.load_settings_btn).clicked() {
-                self.load_settings();
-            }
-        });
+            ui.add_space(6.0);
+            ui.label(RichText::new(t.model_settings_hint).size(11.5).color(theme::MUTED2));
+        } else if self.model.entries.is_empty() {
+            ui.weak(t.no_models_loaded);
+        } else {
+            ui.weak(t.select_single_model);
+        }
+    }
+
+    /// Settings window: options set once and rarely touched again.
+    fn settings_window(&mut self, context: &egui::Context) {
+        if !self.show_settings {
+            return;
+        }
+        let t = self.t();
+        let mut open = true;
+        let mut done = false;
+        egui::Window::new(t.settings_window_title)
+            .id(Id::new("settings_window"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size([640.0, 600.0])
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(context, |ui| {
+                ScrollArea::vertical().max_height(540.0).show(ui, |ui| {
+                    ui.set_width(624.0);
+                    theme::section_label(ui, t.settings_general);
+                    self.language_selector(ui);
+                    ui.add_space(4.0);
+                    self.settings_file_inputs(ui);
+                    ui.horizontal(|ui| {
+                        if ui.button(t.save_settings_btn).clicked() {
+                            self.save_settings();
+                        }
+                        if ui.button(t.load_settings_btn).clicked() {
+                            self.load_settings();
+                        }
+                    });
+                    ui.separator();
+                    theme::section_label(ui, t.ce_model_export);
+                    self.model_export_inputs(ui);
+                    ui.separator();
+                    theme::section_label(ui, t.settings_rc);
+                    self.rc_path_field(ui);
+                    ui.label(RichText::new(t.rc_batch_hint).size(11.0).color(theme::MUTED2));
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(t.settings_footer).size(11.5).color(theme::MUTED2));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(theme::primary_button(t.settings_done, 26.0)).clicked() {
+                            done = true;
+                        }
+                    });
+                });
+            });
+        if !open || done {
+            self.show_settings = false;
+            self.save_preferences();
+        }
     }
 
     /// Language combo. egui is immediate-mode, so a switch re-renders the whole
@@ -2616,7 +2792,6 @@ impl WorkflowApp {
 
     fn model_export_inputs(&mut self, ui: &mut egui::Ui) {
         let t = self.t();
-        ui.strong(t.ce_model_export);
         ui.label(t.optional_manifest);
         let (mut changed, browse) = path_row(
             ui,
@@ -2673,8 +2848,6 @@ impl WorkflowApp {
         {
             self.save_preferences();
         }
-        self.rc_path_field(ui);
-        ui.weak(self.t().rc_batch_hint);
     }
 
     fn model_export_action(&mut self, ui: &mut egui::Ui) {
@@ -3510,14 +3683,96 @@ impl eframe::App for WorkflowApp {
         self.right_panel(context);
         self.central_panel(context);
         self.patch_window_ui(context);
+        self.settings_window(context);
         self.diagnostics_popover(context);
         self.process_modal(context);
         self.export_modal(context);
         self.batch_modal(context);
+        self.screenshot_hook(context);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         let _ = self.preferences.save();
+    }
+}
+
+/// State of the `TEXPROC_GUI_SCREENSHOT` test hook.
+struct ScreenshotHook {
+    path: PathBuf,
+    /// `TEXPROC_GUI_SCREENSHOT_VIEW`: `settings`, `model`, or `group:<name>`.
+    view: String,
+    settled_frames: u32,
+    requested: bool,
+}
+
+impl ScreenshotHook {
+    fn from_env() -> Option<Self> {
+        let path = std::env::var_os("TEXPROC_GUI_SCREENSHOT")?;
+        Some(Self {
+            path: PathBuf::from(path),
+            view: std::env::var("TEXPROC_GUI_SCREENSHOT_VIEW").unwrap_or_default(),
+            settled_frames: 0,
+            requested: false,
+        })
+    }
+}
+
+impl WorkflowApp {
+    fn screenshot_hook(&mut self, context: &egui::Context) {
+        let Some(hook) = self.screenshot.as_mut() else {
+            return;
+        };
+        let image = context.input(|input| {
+            input.events.iter().find_map(|event| match event {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let Some(image) = image {
+            let [width, height] = image.size;
+            let bytes = image.pixels.iter().flat_map(|pixel| pixel.to_array()).collect::<Vec<_>>();
+            if let Err(error) =
+                image::save_buffer(&hook.path, &bytes, width as u32, height as u32, image::ColorType::Rgba8)
+            {
+                append_crash_log(&format!("screenshot hook: {error}"));
+            }
+            context.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        context.request_repaint();
+        let busy = self.texture.scan_receiver.is_some()
+            || !self.model.load_receivers.is_empty()
+            || self.preview.receiver.is_some();
+        if busy || hook.requested {
+            return;
+        }
+        if hook.settled_frames == 0 {
+            match hook.view.as_str() {
+                "settings" => self.show_settings = true,
+                "model" => {
+                    self.tab = WorkflowTab::Model;
+                    if !self.model.entries.is_empty() {
+                        self.model.selected = BTreeSet::from([0]);
+                    }
+                }
+                view => {
+                    if let Some(name) = view.strip_prefix("group:") {
+                        self.tab = WorkflowTab::Textures;
+                        self.texture.selected_group = self.texture.document.as_ref().and_then(|document| {
+                            document.scan().groups.iter().position(|group| group.base_name == name)
+                        });
+                    }
+                }
+            }
+        }
+        let Some(hook) = self.screenshot.as_mut() else {
+            return;
+        };
+        hook.settled_frames += 1;
+        if hook.settled_frames >= 60 {
+            hook.requested = true;
+            context.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+        }
     }
 }
 
@@ -3533,15 +3788,17 @@ fn path_row(
     let mut changed = false;
     let mut browse = false;
     ui.push_id(salt, |ui| {
-        ui.horizontal(|ui| {
+        // Right-to-left: the button takes its natural width, the field the rest.
+        let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+        ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            browse = ui.button(browse_label).clicked();
             changed = ui
                 .add(
                     TextEdit::singleline(value)
-                        .desired_width((ui.available_width() - 74.0).max(120.0))
+                        .desired_width(ui.available_width().max(120.0))
                         .hint_text(hint),
                 )
                 .changed();
-            browse = ui.button(browse_label).clicked();
         });
     });
     (changed, browse)
