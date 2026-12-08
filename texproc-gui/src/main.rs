@@ -457,6 +457,8 @@ struct WorkflowApp {
     show_settings: bool,
     /// Whether the first-frame "window larger than monitor" check ran.
     fitted_to_monitor: bool,
+    /// One-shot open/close request for the Advanced section (screenshot hook).
+    force_advanced_open: Option<bool>,
     /// Test hook: `TEXPROC_GUI_SCREENSHOT=<png>` saves one frame once loading
     /// settles, then closes the window (verification without a visible desktop).
     screenshot: Option<ScreenshotHook>,
@@ -481,6 +483,7 @@ impl WorkflowApp {
             show_diagnostics: false,
             show_settings: false,
             fitted_to_monitor: false,
+            force_advanced_open: None,
             screenshot: ScreenshotHook::from_env(),
             model: ModelState::default(),
             status: String::new(),
@@ -2082,9 +2085,7 @@ impl WorkflowApp {
         let t = self.t();
         ui.add_space(4.0);
         ui.add(
-            TextEdit::singleline(&mut self.preferences.import_path)
-                .hint_text(t.texture_path_hint)
-                .desired_width(f32::INFINITY),
+            TextEdit::singleline(&mut self.preferences.import_path).desired_width(f32::INFINITY),
         );
         ui.horizontal_wrapped(|ui| {
             if ui.button(t.add_path).clicked() {
@@ -2166,9 +2167,7 @@ impl WorkflowApp {
         ui.add_space(4.0);
         ui.label(RichText::new(t.model_import_desc).size(11.5).color(theme::MUTED2));
         ui.add(
-            TextEdit::singleline(&mut self.preferences.model_path)
-                .hint_text(t.fbx_path_hint)
-                .desired_width(f32::INFINITY),
+            TextEdit::singleline(&mut self.preferences.model_path).desired_width(f32::INFINITY),
         );
         ui.horizontal_wrapped(|ui| {
             if ui.button(t.add_path).clicked() {
@@ -2404,7 +2403,12 @@ impl WorkflowApp {
                         ui.label(RichText::new(scope).strong().color(theme::INK));
                     });
                     ui.separator();
-                    ScrollArea::vertical().show(ui, |ui| {
+                    let mut scroll = ScrollArea::vertical();
+                    if self.force_advanced_open.is_some() {
+                        // Screenshot hook: show the Advanced section.
+                        scroll = scroll.vertical_scroll_offset(10_000.0);
+                    }
+                    scroll.show(ui, |ui| {
                         // Output folders change per batch, so they stay in the main window.
                         theme::section_label(ui, t.inspector_output);
                         self.output_directory_fields(ui);
@@ -2564,7 +2568,6 @@ impl WorkflowApp {
             ui,
             "texture_output",
             &mut self.preferences.texture_output_directory,
-            r"C:\output\textures",
             t.browse,
         );
         if browse {
@@ -2585,7 +2588,6 @@ impl WorkflowApp {
             ui,
             "model_output",
             &mut self.preferences.model_output_directory,
-            r"C:\output\model",
             t.browse,
         );
         if browse {
@@ -2606,9 +2608,10 @@ impl WorkflowApp {
         let t = self.t();
         Grid::new("primary_texture_settings")
             .num_columns(2)
+            .max_col_width((ui.available_width() * 0.6).max(110.0))
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
-                ui.label(t.output_resolution_label);
+                ui.add(egui::Label::new(t.output_resolution_label).wrap());
                 ComboBox::from_id_salt("resolution")
                     .selected_text(resolution_label(self.settings.output_resolution))
                     .show_ui(ui, |ui| {
@@ -2624,7 +2627,7 @@ impl WorkflowApp {
                         }
                     });
                 ui.end_row();
-                ui.label(t.diffuse_format_label);
+                ui.add(egui::Label::new(t.diffuse_format_label).wrap());
                 ComboBox::from_id_salt("diff_format")
                     .selected_text(match self.settings.diff_format {
                         DiffFormat::Albedo => "albedo",
@@ -2691,7 +2694,9 @@ impl WorkflowApp {
 
     fn advanced_settings(&mut self, ui: &mut egui::Ui) {
         let t = self.t();
-        ui.collapsing(t.advanced_heading, |ui| {
+        egui::CollapsingHeader::new(t.advanced_heading)
+            .open(self.force_advanced_open.take())
+            .show(ui, |ui| {
             ui.checkbox(&mut self.settings.normalize_height, t.normalize_height);
             ui.checkbox(&mut self.settings.dither, t.dither);
             ui.checkbox(
@@ -2709,9 +2714,11 @@ impl WorkflowApp {
                 .on_hover_text(t.metal_gate_hover);
             Grid::new("advanced_texture_settings")
                 .num_columns(2)
+                .max_col_width((ui.available_width() * 0.62).max(110.0))
                 .show(ui, |ui| {
-                    ui.label(t.arm_order_label);
+                    ui.add(egui::Label::new(t.arm_order_label).wrap());
                     ComboBox::from_id_salt("arm_order")
+                        .width(72.0)
                         .selected_text(match self.settings.arm_order {
                             ArmOrder::Arm => "ARM",
                             ArmOrder::Orm => "ORM",
@@ -2723,28 +2730,28 @@ impl WorkflowApp {
                             ui.selectable_value(&mut self.settings.arm_order, ArmOrder::Rma, "RMA");
                         });
                     ui.end_row();
-                    ui.label(t.height_normal_strength);
+                    ui.add(egui::Label::new(t.height_normal_strength).wrap());
                     ui.add(
                         egui::DragValue::new(&mut self.settings.normal_from_height_strength)
                             .speed(0.1)
                             .range(0.0..=100.0),
                     );
                     ui.end_row();
-                    ui.label(t.emissive_brightness_label);
+                    ui.add(egui::Label::new(t.emissive_brightness_label).wrap());
                     ui.add(
                         egui::DragValue::new(&mut self.settings.emissive_brightness)
                             .speed(0.05)
                             .range(0.0..=20.0),
                     );
                     ui.end_row();
-                    ui.label(t.sss_intensity_label);
+                    ui.add(egui::Label::new(t.sss_intensity_label).wrap());
                     ui.add(
                         egui::DragValue::new(&mut self.settings.sss_intensity)
                             .speed(0.05)
                             .range(0.0..=20.0),
                     );
                     ui.end_row();
-                    ui.label(t.sss_contrast_label);
+                    ui.add(egui::Label::new(t.sss_contrast_label).wrap());
                     ui.add(
                         egui::DragValue::new(&mut self.settings.sss_contrast)
                             .speed(0.05)
@@ -2752,43 +2759,19 @@ impl WorkflowApp {
                     );
                     ui.end_row();
 
-                    ui.add_enabled_ui(self.settings.metal_gate, |ui| {
-                        Grid::new("metal_gate_settings")
-                            .num_columns(2)
-                            .show(ui, |ui| {
-                                ui.label(t.mg_metallic_cut);
-                                ui.add(
-                                    egui::DragValue::new(
-                                        &mut self.settings.metal_gate_metallic_cut,
-                                    )
-                                    .speed(0.01)
-                                    .range(0.0..=1.0),
-                                );
-                                ui.end_row();
-                                ui.label(t.mg_spec_min);
-                                ui.add(
-                                    egui::DragValue::new(&mut self.settings.metal_gate_spec_min)
-                                        .speed(0.01)
-                                        .range(0.0..=1.0),
-                                );
-                                ui.end_row();
-                                ui.label(t.mg_gloss_cut);
-                                ui.add(
-                                    egui::DragValue::new(&mut self.settings.metal_gate_gloss_cut)
-                                        .speed(0.01)
-                                        .range(0.0..=1.0),
-                                );
-                                ui.end_row();
-                                ui.label(t.mg_transition);
-                                ui.add(
-                                    egui::DragValue::new(&mut self.settings.metal_gate_transition)
-                                        .speed(0.01)
-                                        .range(0.0..=0.5),
-                                );
-                                ui.end_row();
-                            });
-                    });
-                    ui.end_row();
+                    // Metal Gate rows live in the same grid so every label lines up;
+                    // they grey out while Metal Gate is off.
+                    let gate = self.settings.metal_gate;
+                    for (label, value, max) in [
+                        (t.mg_metallic_cut, &mut self.settings.metal_gate_metallic_cut, 1.0),
+                        (t.mg_spec_min, &mut self.settings.metal_gate_spec_min, 1.0),
+                        (t.mg_gloss_cut, &mut self.settings.metal_gate_gloss_cut, 1.0),
+                        (t.mg_transition, &mut self.settings.metal_gate_transition, 0.5),
+                    ] {
+                        ui.add_enabled(gate, egui::Label::new(label).wrap());
+                        ui.add_enabled(gate, egui::DragValue::new(value).speed(0.01).range(0.0..=max));
+                        ui.end_row();
+                    }
                 });
         });
     }
@@ -2800,7 +2783,6 @@ impl WorkflowApp {
             ui,
             "settings_path",
             &mut self.preferences.settings_path,
-            "texproc-settings.json",
             t.browse,
         );
         if browse {
@@ -2874,7 +2856,6 @@ impl WorkflowApp {
             ui,
             "manifest_path",
             &mut self.preferences.manifest_path,
-            t.hint_manifest,
             t.browse,
         );
         if browse {
@@ -2893,7 +2874,6 @@ impl WorkflowApp {
             ui,
             "overrides_path",
             &mut self.preferences.overrides_path,
-            t.hint_overrides,
             t.browse,
         );
         changed |= overrides_changed;
@@ -2972,6 +2952,12 @@ impl WorkflowApp {
         ui.label(t.rc_path_label);
         let resolution = resolve_rc_path(&self.preferences.rc_path);
         let invalid = resolution.configured_invalid || resolution.path.is_none();
+        // An empty field shows the auto-detected rc.exe (greyed) instead of an example.
+        let detected = resolution
+            .path
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
         let stroke = if invalid {
             Stroke::new(1.5, Color32::from_rgb(210, 70, 65))
         } else {
@@ -2988,7 +2974,7 @@ impl WorkflowApp {
                         .add(
                             TextEdit::singleline(&mut self.preferences.rc_path)
                                 .desired_width((ui.available_width() - 74.0).max(120.0))
-                                .hint_text(r"C:\CryEngine\Tools\rc\rc.exe"),
+                                .hint_text(detected.as_str()),
                         )
                         .changed();
                 });
@@ -3014,15 +3000,20 @@ impl WorkflowApp {
         if resolution.configured_invalid {
             ui.label(
                 RichText::new(match (&resolution.path, resolution.source) {
-                    (Some(path), source) => {
-                        fill(t.rc_invalid_using, &[source, &path.display().to_string()])
-                    }
+                    (Some(path), source) => fill(
+                        t.rc_invalid_using,
+                        &[rc_source_label(source), &path.display().to_string()],
+                    ),
                     (None, _) => t.rc_not_configured_full.to_owned(),
                 })
                 .color(Color32::from_rgb(210, 70, 65)),
             );
-        } else if let Some(path) = &resolution.path {
-            ui.weak(fill(t.rc_using, &[resolution.source, &path.display().to_string()]));
+        } else if resolution.path.is_some() {
+            if resolution.source == converter::rc_locate::SOURCE_CONFIGURED {
+                ui.weak(t.rc_using_configured);
+            } else {
+                ui.weak(fill(t.rc_using, &[rc_source_label(resolution.source)]));
+            }
         } else {
             ui.label(RichText::new(t.rc_not_configured_full).color(Color32::from_rgb(210, 70, 65)));
         }
@@ -3955,6 +3946,10 @@ impl WorkflowApp {
         if hook.settled_frames == 0 {
             match hook.view.as_str() {
                 "settings" => self.show_settings = true,
+                "advanced" => {
+                    self.tab = WorkflowTab::Textures;
+                    self.force_advanced_open = Some(true);
+                }
                 "model" => {
                     self.tab = WorkflowTab::Model;
                     if !self.model.entries.is_empty() {
@@ -3998,7 +3993,6 @@ fn path_row(
     ui: &mut egui::Ui,
     salt: &str,
     value: &mut String,
-    hint: &str,
     browse_label: &str,
 ) -> (bool, bool) {
     let mut changed = false;
@@ -4010,9 +4004,7 @@ fn path_row(
             browse = ui.button(browse_label).clicked();
             changed = ui
                 .add(
-                    TextEdit::singleline(value)
-                        .desired_width(ui.available_width().max(120.0))
-                        .hint_text(hint),
+                    TextEdit::singleline(value).desired_width(ui.available_width().max(120.0)),
                 )
                 .changed();
         });
@@ -4290,6 +4282,18 @@ struct RcPathResolution {
     path: Option<PathBuf>,
     source: &'static str,
     configured_invalid: bool,
+}
+
+/// Short name of where rc.exe was found, for "Using <source> CryEngine path".
+fn rc_source_label(source: &str) -> &str {
+    use converter::rc_locate::*;
+    match source {
+        SOURCE_REGISTRY => "registry",
+        SOURCE_ENGINE_LIST => "cryengine.json",
+        SOURCE_LAUNCHER => "Launcher",
+        SOURCE_LEGACY => "default",
+        other => other,
+    }
 }
 
 /// rc.exe search, shared with `converter locate-rc`: configured path,
