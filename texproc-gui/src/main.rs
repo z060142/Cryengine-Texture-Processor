@@ -1855,7 +1855,7 @@ impl WorkflowApp {
                     }
                 }
                 ui.add_space(6.0);
-                ui.hyperlink_to(t.open_output_folder, file_url(&summary.output_directory));
+                open_folder_link(ui, t.open_output_folder, &summary.output_directory);
                 ui.add_space(8.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     close = ui.button(t.close).clicked();
@@ -1903,10 +1903,7 @@ impl WorkflowApp {
                 if let Some(cgf) = &self.model.export_cgf {
                     ui.label(format!("CGF: {}", cgf.display()));
                 }
-                ui.hyperlink_to(
-                    t.open_output_folder,
-                    file_url(Path::new(&self.preferences.model_output_directory)),
-                );
+                open_folder_link(ui, t.open_output_folder, Path::new(&self.preferences.model_output_directory));
                 ui.add_space(8.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     close = ui.button(t.close).clicked();
@@ -1981,7 +1978,7 @@ impl WorkflowApp {
                     }
                 });
                 ui.add_space(6.0);
-                ui.hyperlink_to(t.open_output_folder, file_url(Path::new(&model_output)));
+                open_folder_link(ui, t.open_output_folder, Path::new(&model_output));
                 ui.add_space(8.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     close = ui.button(t.close).clicked();
@@ -2844,7 +2841,7 @@ impl WorkflowApp {
         }
         if let Some(summary) = &self.process_summary {
             if !self.process_modal_open {
-                ui.hyperlink_to(t.open_output_folder, file_url(&summary.output_directory));
+                open_folder_link(ui, t.open_output_folder, &summary.output_directory);
             }
         }
     }
@@ -4201,8 +4198,14 @@ fn resolution_label(value: OutputResolution) -> String {
     }
 }
 
-fn file_url(path: &Path) -> String {
-    format!("file:///{}", path.to_string_lossy().replace('\\', "/"))
+/// A link that opens `path` in Windows Explorer (not the web browser, which is
+/// what a `file:///` hyperlink would do).
+fn open_folder_link(ui: &mut egui::Ui, text: &str, path: &Path) {
+    if ui.link(text).on_hover_text(path.display().to_string()).clicked() {
+        let folder = path.to_string_lossy().replace('/', "\\");
+        // explorer.exe exits non-zero even on success, so its status is ignored.
+        let _ = std::process::Command::new("explorer").arg(folder).spawn();
+    }
 }
 
 /// Referenced (on-disk) + embedded (extracted to a cache dir) textures pulled
