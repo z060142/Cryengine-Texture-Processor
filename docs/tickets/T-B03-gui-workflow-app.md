@@ -1423,3 +1423,14 @@ Import 清單版式維持一致。
 - 只實作票面 R11 明訂的「Diffuse 檔含 alpha」觸發；未移植 Python
   `_material_has_alpha` 另一分支（群組內含 alpha/opacity/mask 型別貼圖即判）——
   本管線 opacity 已烘進 diff 的 A 通道，diff-alpha 探針即覆蓋實際案例。
+
+## 工作台改版（2026-12-08，隨 v2.5.0 發布）
+
+`redesign-ui` 分支，業主逐輪拉取建置驗收後發布。
+
+- 深色工作台主題（`theme.rs`），左側導覽（Textures / Models）、右側屬性面板；只需設定一次的選項（語言、設定檔、CE 匯出、RC Path）移到設定視窗。
+- 貼圖群組改為單一展開的手風琴：抽屜顯示縮圖、大圖、改輸出名稱（只改 base_name）、Add Related 與 patch 視窗按鈕。
+- 小螢幕／高縮放適配；Output Texture Types 獨立成屬性面板區段；RC Path 留空時顯示自動偵測結果。
+- Windows 標題列併入頂端列（無邊框視窗，自繪拖曳、最大化、縮放邊框）。
+- 測試掛鉤：`TEXPROC_GUI_SCREENSHOT`、`TEXPROC_GUI_SCREENSHOT_VIEW`、`TEXPROC_GUI_SCREENSHOT_SIZE`，只擷取程式本身畫面。
+- 驗證：texproc 99、GUI lib 20 / bin 46 測試全綠；texproc 與 converter 原始碼自 v2.4.0 未動，輸出不變。

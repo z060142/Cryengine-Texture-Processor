@@ -1,6 +1,6 @@
 # T-B02 (Backlog) — egui 最小 group 檢視/指派面板
 
-狀態：UI/UX REWORKED／AWAITING OWNER RE-SIGNOFF（2026-07-26；核心、release build 與重做後原生 GUI 煙測已通過）
+狀態：CLOSED（2026-12-08，由 T-B03 取代：業主否決本票 UX 後改由 T-B03 重做，model 層由 T-B03 繼承，本票不再需要重新簽核）
 出處：DEF-17 業主裁決——像素猜測移除後，unknown 的人工指派由 UI 承接（對應舊 PySide `texture_group_panel` 的 unknown 指派功能）。
 
 ## 範圍（最小可用）
