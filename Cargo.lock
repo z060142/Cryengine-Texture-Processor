@@ -261,7 +261,7 @@ dependencies = [
 
 [[package]]
 name = "ce-schema"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -364,7 +364,7 @@ dependencies = [
 
 [[package]]
 name = "converter"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "ce-schema",
  "clap",
@@ -2181,7 +2181,7 @@ dependencies = [
 
 [[package]]
 name = "texproc"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "ce-schema",
  "clap",
@@ -2195,7 +2195,7 @@ dependencies = [
 
 [[package]]
 name = "texproc-gui"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "converter",
  "eframe",
