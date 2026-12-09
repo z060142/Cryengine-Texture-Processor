@@ -162,6 +162,10 @@ const IMAGE_FILTER: &str = "Images (png, jpg, jpeg, tif, tiff, exr, hdr, tga, bm
 const FBX_FILTER: &str = "FBX models (*.fbx)\0*.fbx\0All files (*.*)\0*.*\0";
 const JSON_FILTER: &str = "JSON files (*.json)\0*.json\0All files (*.*)\0*.*\0";
 
+// Wait out a memory shortage instead of aborting mid-batch.
+#[global_allocator]
+static ALLOC: texproc::alloc_guard::PatientAlloc = texproc::alloc_guard::PatientAlloc;
+
 fn main() -> eframe::Result {
     install_crash_logger();
     // Synthetic-panic trigger: a GUI has no console, so this lets us verify the
@@ -260,9 +264,14 @@ fn crash_log_path() -> Option<PathBuf> {
 
 /// Install a panic hook that appends a timestamped panic message + backtrace to
 /// crash.log, then chains to the default hook. Caught batch panics are logged
-/// too; an outright abort (e.g. OOM) is not a Rust panic and cannot be hooked —
-/// the batch memory budget is what keeps that from happening.
+/// too. Running out of memory aborts without a panic, so the allocator's
+/// failure hook records that case.
 fn install_crash_logger() {
+    texproc::alloc_guard::set_failure_hook(|bytes| {
+        append_crash_log(&format!(
+            "out of memory: an allocation of {bytes} bytes still failed after waiting; the program will now abort"
+        ));
+    });
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let backtrace = std::backtrace::Backtrace::force_capture();
@@ -426,6 +435,8 @@ struct BatchState {
     current: usize,
     current_name: String,
     stage: String,
+    /// `Some` while the texture stage (before the first model) is running.
+    texture_fraction: Option<f32>,
     succeeded: Vec<String>,
     failed: Vec<(String, String)>,
     done: bool,
@@ -760,7 +771,9 @@ impl WorkflowApp {
         self.status = self.t().exporting_intermediates.to_owned();
     }
 
-    /// Export All: iterate every loaded model sequentially in a worker.
+    /// Export All Models: every loaded model, sequentially in one worker. With
+    /// "export textures with model" on, the models' material texture groups are
+    /// processed first, each group once even when several models share it.
     fn start_batch_export(&mut self) {
         if self.model.entries.is_empty() {
             self.status = self.t().load_fbx_first.to_owned();
@@ -775,10 +788,60 @@ impl WorkflowApp {
             self.status = fill(self.t().create_model_output_fail, &[&error.to_string()]);
             return;
         }
+        // Texture stage: the groups holding any texture a loaded model's
+        // materials reference (the same per-model rule as Export CE Model).
+        let groups = match &self.texture.document {
+            Some(document) if self.preferences.export_associated_textures => document
+                .scan()
+                .groups
+                .iter()
+                .filter(|group| {
+                    !group.slots.is_empty()
+                        && self
+                            .model
+                            .entries
+                            .iter()
+                            .any(|entry| group_contains_ingested(group, &entry.fbx_ingested))
+                })
+                .cloned()
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        let textures = match groups.is_empty() {
+            false => {
+                let output_dir = PathBuf::from(self.preferences.texture_output_directory.trim());
+                if output_dir.as_os_str().is_empty() {
+                    self.status = self.t().set_texture_output_first.to_owned();
+                    return;
+                }
+                if let Err(error) = fs::create_dir_all(&output_dir) {
+                    self.status = fill(self.t().create_texture_output_fail, &[&error.to_string()]);
+                    return;
+                }
+                Some(worker::AssociatedTextures {
+                    scan: ScanResult {
+                        version: 1,
+                        groups,
+                        diagnostics: Vec::new(),
+                    },
+                    settings: self.settings.clone(),
+                    output_dir,
+                    generate_dds: self.preferences.generate_dds,
+                    delete_tif: self.preferences.delete_tif_after_dds,
+                })
+            }
+            true => None,
+        };
         let mut jobs = Vec::with_capacity(self.model.entries.len());
         for index in 0..self.model.entries.len() {
             match self.build_model_job(index) {
-                Ok(job) => jobs.push(job),
+                Ok(mut job) => {
+                    // The texture stage above already covers every model's
+                    // groups, so a model must not process its own a second time.
+                    job.associated = None;
+                    job.texture_dir = optional_path(&self.preferences.texture_output_directory);
+                    jobs.push(job);
+                }
                 Err(error) => {
                     self.status = error;
                     return;
@@ -789,6 +852,7 @@ impl WorkflowApp {
         let rc_resolution = resolve_rc_path(&self.preferences.rc_path);
         self.model.rc_missing_warning = rc_resolution.path.is_none();
         let job = worker::start_batch_export(
+            textures,
             jobs,
             rc_resolution.path,
             output,
@@ -801,6 +865,7 @@ impl WorkflowApp {
             current: 0,
             current_name: String::new(),
             stage: self.t().preparing.to_owned(),
+            texture_fraction: None,
             succeeded: Vec::new(),
             failed: Vec::new(),
             done: false,
@@ -907,25 +972,15 @@ impl WorkflowApp {
         self.add_related_for(selected);
     }
 
-    /// Add Related for explicit textures (the import-list selection, or every
-    /// texture of a group from its drawer).
-    fn add_related_for(&mut self, selected: Vec<PathBuf>) {
-        if selected.is_empty() {
-            self.status = self.t().select_textures_first.to_owned();
-            return;
-        }
-        let suffixes = match SuffixTable::embedded() {
-            Ok(value) => value,
-            Err(error) => {
-                self.status = error.to_string();
-                return;
-            }
-        };
-        let wanted = texproc_gui::related_wanted_bases(&selected, &suffixes);
+    /// The not-yet-imported sibling maps (same folder, same base name) of
+    /// `selected`, plus how many folders were listed. Filenames only.
+    fn find_related(&self, selected: &[PathBuf], suffixes: &SuffixTable) -> (Vec<PathBuf>, usize) {
+        let wanted = texproc_gui::related_wanted_bases(selected, suffixes);
         let already = self
             .texture
             .files
             .iter()
+            .chain(selected)
             .map(|path| path.to_string_lossy().to_lowercase())
             .collect::<BTreeSet<_>>();
         let mut to_add = Vec::new();
@@ -940,9 +995,27 @@ impl WorkflowApp {
                 .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
                 .collect::<Vec<_>>();
             to_add.extend(texproc_gui::related_matches_in_dir(
-                directory, &filenames, bases, &already, &suffixes,
+                directory, &filenames, bases, &already, suffixes,
             ));
         }
+        (to_add, dirs_scanned)
+    }
+
+    /// Add Related for explicit textures (the import-list selection, or every
+    /// texture of a group from its drawer).
+    fn add_related_for(&mut self, selected: Vec<PathBuf>) {
+        if selected.is_empty() {
+            self.status = self.t().select_textures_first.to_owned();
+            return;
+        }
+        let suffixes = match SuffixTable::embedded() {
+            Ok(value) => value,
+            Err(error) => {
+                self.status = error.to_string();
+                return;
+            }
+        };
+        let (to_add, dirs_scanned) = self.find_related(&selected, &suffixes);
         let added = to_add.len();
         if added == 0 {
             self.status = fill(self.t().no_related_found, &[&dirs_scanned.to_string()]);
@@ -968,16 +1041,21 @@ impl WorkflowApp {
             Ok(ingest) if ingest.paths.is_empty() => {
                 self.status = self.t().no_textures_in_fbx.to_owned();
             }
-            Ok(ingest) => {
+            Ok(mut ingest) => {
+                // An FBX usually references only some maps of a material
+                // (base colour, normal, roughness). Bring in the rest of each
+                // material's texture group — metallic, AO, height… — so the
+                // group is complete without a manual Add Related.
+                if let Ok(suffixes) = SuffixTable::embedded() {
+                    let (related, _) = self.find_related(&ingest.paths, &suffixes);
+                    ingest.paths.extend(related);
+                }
                 let tab = self.tab;
                 self.texture.pending_fbx_import = Some((ingest.paths.len(), ingest.embedded));
                 // Record ingestion origin (on this model's entry) so "Export
                 // associated textures with model" can pick out exactly its groups.
                 self.model.entries[entry_index].fbx_ingested.extend(
-                    ingest
-                        .paths
-                        .iter()
-                        .map(|path| path.to_string_lossy().to_lowercase()),
+                    ingest.paths.iter().map(|path| ingested_path_key(path)),
                 );
                 self.add_texture_roots(ingest.paths);
                 self.tab = tab;
@@ -1483,6 +1561,11 @@ impl WorkflowApp {
                         batch.total = total;
                         batch.current_name = name;
                         batch.stage = stage;
+                        batch.texture_fraction = None;
+                    }
+                    Ok(BatchExportEvent::Textures { stage, fraction }) => {
+                        batch.stage = stage;
+                        batch.texture_fraction = Some(fraction);
                     }
                     Ok(BatchExportEvent::ModelDone { name, ok, detail }) => {
                         if ok {
@@ -1958,16 +2041,22 @@ impl WorkflowApp {
             ui.set_width(560.0);
             if !batch.done {
                 ui.heading(t.exporting_models_heading);
-                ui.label(fill(
-                    t.batch_model_progress,
-                    &[
-                        &batch.current.max(1).to_string(),
-                        &batch.total.to_string(),
-                        &batch.current_name,
-                    ],
-                ));
+                if batch.texture_fraction.is_some() {
+                    ui.label(t.batch_textures_step);
+                } else {
+                    ui.label(fill(
+                        t.batch_model_progress,
+                        &[
+                            &batch.current.max(1).to_string(),
+                            &batch.total.to_string(),
+                            &batch.current_name,
+                        ],
+                    ));
+                }
                 ui.label(&batch.stage);
-                let progress = if batch.total == 0 {
+                let progress = if let Some(fraction) = batch.texture_fraction {
+                    fraction
+                } else if batch.total == 0 {
                     0.0
                 } else {
                     batch.current.saturating_sub(1) as f32 / batch.total as f32
@@ -2915,13 +3004,6 @@ impl WorkflowApp {
             self.save_preferences();
         }
         if ui
-            .checkbox(&mut self.preferences.export_associated_textures, t.export_associated)
-            .on_hover_text(t.export_associated_hover)
-            .changed()
-        {
-            self.save_preferences();
-        }
-        if ui
             .checkbox(&mut self.preferences.delete_request_json, t.delete_request_json)
             .on_hover_text(t.delete_request_hover)
             .changed()
@@ -2938,6 +3020,15 @@ impl WorkflowApp {
         let exporting = self.model.export_receiver.is_some()
             || self.model.batch.as_ref().is_some_and(|batch| !batch.done);
         let t = self.t();
+        // Applies to both export buttons below: whether a model's material
+        // texture groups are processed along with it.
+        if ui
+            .checkbox(&mut self.preferences.export_associated_textures, t.export_associated)
+            .on_hover_text(t.export_associated_hover)
+            .changed()
+        {
+            self.save_preferences();
+        }
         if ui
             .add_enabled(
                 single_ok && !exporting,
@@ -3896,6 +3987,16 @@ impl eframe::App for WorkflowApp {
         }
         self.poll_workers(context);
         self.poll_thumbs(context);
+        // A minimized window is 0x0. Laying the panels out in it clamps the side
+        // panels to nothing, and egui remembers that as their new width, so the
+        // widths the user dragged would be gone after restoring the window.
+        let hidden = context.input(|input| input.viewport().minimized == Some(true))
+            || context.content_rect().width() < 100.0;
+        if hidden {
+            context.request_repaint_after(std::time::Duration::from_millis(200));
+            self.screenshot_hook(context);
+            return;
+        }
         self.top_bar(context);
         self.status_bar(context);
         self.left_panel(context);
@@ -3967,9 +4068,14 @@ impl WorkflowApp {
         if busy || hook.requested {
             return;
         }
+        // `minimize`: minimize and restore the window before the screenshot.
+        if hook.view == "minimize" && (hook.settled_frames == 0 || hook.settled_frames == 30) {
+            context.send_viewport_cmd(egui::ViewportCommand::Minimized(hook.settled_frames == 0));
+        }
         if hook.settled_frames == 0 {
             match hook.view.as_str() {
                 "settings" => self.show_settings = true,
+                "minimize" => {}
                 "advanced" => {
                     self.tab = WorkflowTab::Textures;
                     self.force_advanced_open = Some(true);
@@ -4193,14 +4299,22 @@ fn source_type_for_path(document: Option<&ReviewDocument>, path: &Path) -> Strin
         .map_or_else(|| "unknown".to_owned(), |entry| entry.source_type.clone())
 }
 
+/// Key of an FBX-ingested texture, in the same form as a scan entry's path.
+/// The scan canonicalizes its paths, so the FBX's own spelling (relative `..`
+/// parts, forward slashes, no verbatim prefix) must be canonicalized too.
+fn ingested_path_key(path: &Path) -> String {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    normalized_path_key(&canonical.to_string_lossy())
+}
+
 /// True when any of the group's textures (slots or unknown) is in the
-/// FBX-ingested origin set (`ingested` holds lowercased absolute paths).
+/// FBX-ingested origin set (`ingested` holds `ingested_path_key` values).
 fn group_contains_ingested(group: &ScanGroup, ingested: &BTreeSet<String>) -> bool {
     group
         .slots
         .values()
         .chain(group.unknown.iter())
-        .any(|entry| ingested.contains(&entry.path.to_lowercase()))
+        .any(|entry| ingested.contains(&normalized_path_key(&entry.path)))
 }
 
 fn first_group_entry(group: &ScanGroup) -> Option<&ScanEntry> {
@@ -4576,6 +4690,26 @@ mod physicalize_tests {
 #[cfg(test)]
 mod selection_tests {
     use super::*;
+
+    /// v2.5.0 regression: the scan canonicalizes its paths (verbatim prefix),
+    /// so a raw lowercased FBX path never matched and "Export associated
+    /// textures with model" silently exported the model alone.
+    #[test]
+    fn ingested_fbx_texture_matches_its_scanned_group() {
+        let dir = std::env::temp_dir().join(format!("texproc-gui-ingest-{}", std::process::id()));
+        fs::create_dir_all(dir.join("model")).unwrap();
+        fs::write(dir.join("Wall_diffuse.png"), b"").unwrap();
+        // As an FBX spells it: relative to the model folder, forward slashes.
+        let from_fbx = dir.join("model").join("../Wall_diffuse.png");
+        let scan = texproc::scan_inputs(
+            &[dir.join("Wall_diffuse.png")],
+            &texproc::SuffixTable::embedded().unwrap(),
+        )
+        .unwrap();
+        let ingested = BTreeSet::from([ingested_path_key(&from_fbx)]);
+        assert!(group_contains_ingested(&scan.groups[0], &ingested));
+        fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn slot_click_path_matching_ignores_verbatim_prefix_case_and_slashes() {

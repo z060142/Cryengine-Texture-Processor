@@ -38,8 +38,9 @@ pub struct BatchProcessReport {
     pub cancelled: bool,
     pub elapsed_seconds: f64,
     pub rayon_threads: usize,
-    /// Memory admission budget in bytes (50% of physical RAM, or the
-    /// `TEXPROC_MEM_BUDGET_MB` override).
+    /// Smallest memory admission budget (bytes) any wave ran under: the lesser
+    /// of 50% of physical RAM and 2/3 of the memory free when the wave started,
+    /// or the `TEXPROC_MEM_BUDGET_MB` override.
     pub memory_budget_bytes: u64,
     /// Number of admission waves the groups were split into.
     pub waves: usize,
@@ -64,16 +65,29 @@ pub fn process_scan_parallel(
     on_group: impl Fn(&ProcessedGroup) + Send + Sync,
 ) -> Result<BatchProcessReport> {
     let started = Instant::now();
-    let budget = memory_budget_bytes();
-    let waves = plan_waves(&scan.groups, settings, budget);
+    let estimates = scan
+        .groups
+        .iter()
+        .map(|group| estimate_group_bytes(group, settings))
+        .collect::<Vec<_>>();
 
     let mut groups = Vec::new();
     let mut failed = Vec::new();
     let mut wave_count = 0;
-    for wave in &waves {
+    let mut budget = u64::MAX;
+    let mut next = 0;
+    while next < estimates.len() {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
+        // Re-read the budget before every wave: free memory changes during a
+        // long batch (other programs, RAM disks), and a wave sized for memory
+        // that is no longer there aborts the whole process.
+        let wave_budget = memory_budget_bytes();
+        budget = budget.min(wave_budget);
+        let end = wave_end(&estimates, next, wave_budget);
+        let wave = (next..end).collect::<Vec<_>>();
+        next = end;
         wave_count += 1;
         // Every group in a wave sums to <= budget, and rayon runs at most
         // `current_num_threads` at once, so the live working set stays bounded.
@@ -117,7 +131,7 @@ pub fn process_scan_parallel(
         cancelled: cancel.load(Ordering::Relaxed),
         elapsed_seconds: started.elapsed().as_secs_f64(),
         rayon_threads: rayon::current_num_threads(),
-        memory_budget_bytes: budget,
+        memory_budget_bytes: if wave_count == 0 { memory_budget_bytes() } else { budget },
         waves: wave_count,
     })
 }
@@ -208,26 +222,20 @@ pub fn process_scan_group(
     })
 }
 
-/// Split the groups into admission waves whose per-group memory estimates each
-/// sum to at most `budget`. A group larger than the whole budget lands in a
-/// wave of its own (it always runs alone). Input order is preserved.
-fn plan_waves(groups: &[ScanGroup], settings: &TextureSettings, budget: u64) -> Vec<Vec<usize>> {
-    let mut waves = Vec::new();
-    let mut current: Vec<usize> = Vec::new();
-    let mut current_bytes = 0_u64;
-    for (index, group) in groups.iter().enumerate() {
-        let estimate = estimate_group_bytes(group, settings);
-        if !current.is_empty() && current_bytes.saturating_add(estimate) > budget {
-            waves.push(std::mem::take(&mut current));
-            current_bytes = 0;
+/// End (exclusive) of the admission wave starting at `start`: as many groups,
+/// in input order, as fit in `budget` by their memory estimates. The first
+/// group is always admitted, so a group larger than the whole budget runs alone.
+fn wave_end(estimates: &[u64], start: usize, budget: u64) -> usize {
+    let mut bytes = 0_u64;
+    let mut end = start;
+    while end < estimates.len() {
+        bytes = bytes.saturating_add(estimates[end]);
+        if end > start && bytes > budget {
+            break;
         }
-        current.push(index);
-        current_bytes = current_bytes.saturating_add(estimate);
+        end += 1;
     }
-    if !current.is_empty() {
-        waves.push(current);
-    }
-    waves
+    end
 }
 
 /// Estimate the live working set of a group: the sum over its required source
@@ -286,9 +294,15 @@ fn memory_budget_bytes() -> u64 {
     {
         return bytes;
     }
-    physical_memory_bytes()
-        .map(|total| total / 2)
+    system_memory()
+        .map(|(total, available)| budget_from(total, available))
         .unwrap_or(FALLBACK_BUDGET_BYTES)
+}
+
+/// Half of physical RAM, but never more than 2/3 of what is free right now —
+/// on a machine whose memory is already taken, half of the total is not there.
+fn budget_from(total: u64, available: u64) -> u64 {
+    (total / 2).min(available / 3 * 2)
 }
 
 /// Parse the `TEXPROC_MEM_BUDGET_MB` override into a byte budget. A missing,
@@ -301,8 +315,11 @@ fn budget_override_bytes(raw: Option<&str>) -> Option<u64> {
         .map(|megabytes| megabytes.saturating_mul(1024 * 1024))
 }
 
+/// `(total physical, currently available)` bytes. Available is the lesser of
+/// free physical RAM and free commit, since either one running out fails
+/// allocations.
 #[cfg(windows)]
-fn physical_memory_bytes() -> Option<u64> {
+fn system_memory() -> Option<(u64, u64)> {
     #[repr(C)]
     struct MemoryStatusEx {
         length: u32,
@@ -323,11 +340,14 @@ fn physical_memory_bytes() -> Option<u64> {
     // SAFETY: `status` is a correctly sized, zeroed MEMORYSTATUSEX with its
     // length field set, exactly as GlobalMemoryStatusEx requires.
     let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
-    (ok != 0 && status.total_phys > 0).then_some(status.total_phys)
+    (ok != 0 && status.total_phys > 0).then_some((
+        status.total_phys,
+        status.avail_phys.min(status.avail_page_file),
+    ))
 }
 
 #[cfg(not(windows))]
-fn physical_memory_bytes() -> Option<u64> {
+fn system_memory() -> Option<(u64, u64)> {
     None
 }
 
@@ -763,13 +783,32 @@ mod tests {
                 )
             })
             .collect();
+        let estimates: Vec<u64> = groups
+            .iter()
+            .map(|group| estimate_group_bytes(group, &settings))
+            .collect();
+        let waves = |budget| {
+            let mut ends = Vec::new();
+            let mut next = 0;
+            while next < estimates.len() {
+                next = wave_end(&estimates, next, budget);
+                ends.push(next);
+            }
+            ends
+        };
         // Budget for exactly two groups per wave.
-        let waves = plan_waves(&groups, &settings, per_group * 2);
-        assert_eq!(waves, vec![vec![0, 1], vec![2, 3], vec![4]]);
-
+        assert_eq!(waves(per_group * 2), vec![2, 4, 5]);
         // A single group larger than the whole budget still runs, alone.
-        let waves = plan_waves(&groups, &settings, per_group / 2);
-        assert_eq!(waves, vec![vec![0], vec![1], vec![2], vec![3], vec![4]]);
+        assert_eq!(waves(per_group / 2), vec![1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn budget_follows_free_memory_when_it_is_scarce() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // Plenty free: half of physical RAM.
+        assert_eq!(budget_from(96 * GIB, 80 * GIB), 48 * GIB);
+        // Memory mostly taken (the v2.5.0 crash case): 2/3 of what is free.
+        assert_eq!(budget_from(96 * GIB, 21 * GIB), 14 * GIB);
     }
 
     #[test]

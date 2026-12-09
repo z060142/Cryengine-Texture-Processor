@@ -11,6 +11,10 @@ use texproc::{
     TexprocError, TextureSettings,
 };
 
+// Wait out a memory shortage instead of aborting mid-batch.
+#[global_allocator]
+static ALLOC: texproc::alloc_guard::PatientAlloc = texproc::alloc_guard::PatientAlloc;
+
 const HELP_AFTER: &str = "EXIT CODES:\n  0  success\n  1  runtime or I/O failure\n  2  CLI/configuration error\n  3  grouping gate failure";
 
 #[derive(Parser)]

@@ -1,3 +1,4 @@
+pub mod alloc_guard;
 pub mod batch;
 pub mod constants;
 pub mod error;

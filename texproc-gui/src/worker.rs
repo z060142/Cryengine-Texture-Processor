@@ -762,6 +762,11 @@ pub enum BatchExportEvent {
         name: String,
         stage: String,
     },
+    /// Texture stage progress (runs before the first model); `fraction` is 0..=1.
+    Textures {
+        stage: String,
+        fraction: f32,
+    },
     ModelDone {
         name: String,
         ok: bool,
@@ -834,10 +839,93 @@ pub fn start_model_export(
     receiver
 }
 
-/// Batch export (Export All): iterate models sequentially, one convert → RC →
-/// optional DDS per model. A failing model is recorded and the batch continues.
-/// Cancel stops between stages/models and terminates any in-flight RC.
+/// Name of the texture stage's line in the Export All summary.
+pub const BATCH_TEXTURES_NAME: &str = "Textures";
+
+/// Export All's texture stage: the same work as Process Textures (every group →
+/// TIF, then the optional RC → DDS pass), reported as one summary line.
+fn export_all_textures(
+    textures: &AssociatedTextures,
+    rc_exe: Option<&Path>,
+    cancel: &AtomicBool,
+    sender: &mpsc::Sender<BatchExportEvent>,
+) -> (bool, String) {
+    let total = textures.scan.groups.len();
+    let completed = AtomicUsize::new(0);
+    let progress = |stage: String, fraction: f32| {
+        let _ = sender.send(BatchExportEvent::Textures { stage, fraction });
+    };
+    progress(format!("Processing {total} texture groups…"), 0.0);
+    let report = match process_scan_parallel(
+        &textures.scan,
+        &textures.settings,
+        &textures.output_dir,
+        cancel,
+        |group| {
+            let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+            progress(
+                format!("Processing textures {done} / {total} — {}", group.base_name),
+                done as f32 / total.max(1) as f32,
+            );
+        },
+    ) {
+        Ok(report) => report,
+        Err(error) => return (false, format!("texture processing failed: {error}")),
+    };
+    let written: usize = report.groups.iter().map(|group| group.written.len()).sum();
+    let mut failures = report
+        .groups
+        .iter()
+        .flat_map(|group| {
+            group
+                .failures
+                .iter()
+                .map(|failure| format!("{}: {failure}", group.base_name))
+        })
+        .chain(
+            report
+                .failed
+                .iter()
+                .map(|group| format!("{}: {}", group.base_name, group.message)),
+        )
+        .collect::<Vec<_>>();
+    let mut detail = format!("{} groups, {written} files", report.groups.len());
+    if let (Some(rc_exe), true, false) = (rc_exe, textures.generate_dds, report.cancelled) {
+        let tifs = dds_jobs(&report);
+        progress(format!("Compiling {} DDS via RC…", tifs.len()), 0.0);
+        let dds = run_dds_pool(
+            rc_exe,
+            &tifs,
+            &textures.output_dir,
+            textures.delete_tif,
+            cancel,
+            |done, total, name| {
+                progress(
+                    format!("Compiling DDS {done} / {total} — {name}"),
+                    done as f32 / total.max(1) as f32,
+                );
+            },
+            |_, _| {},
+        );
+        detail.push_str(&format!(", {} / {} DDS", dds.succeeded, dds.total));
+        failures.extend(dds.failures);
+    }
+    if report.cancelled {
+        detail.push_str(" (cancelled)");
+    }
+    if failures.is_empty() {
+        (!report.cancelled, detail)
+    } else {
+        (false, format!("{detail}; {}", failures.join("; ")))
+    }
+}
+
+/// Batch export (Export All): first the texture stage (every loaded texture
+/// group, as Process Textures does), then the models sequentially, one convert
+/// → RC per model. A failing stage or model is recorded and the batch
+/// continues. Cancel stops between stages/models and terminates any in-flight RC.
 pub fn start_batch_export(
+    textures: Option<AssociatedTextures>,
     jobs: Vec<ModelJob>,
     rc_exe: Option<PathBuf>,
     output_dir: PathBuf,
@@ -848,6 +936,15 @@ pub fn start_batch_export(
     let worker_cancel = Arc::clone(&cancel);
     thread::spawn(move || {
         let total = jobs.len();
+        if let Some(textures) = &textures {
+            let (ok, detail) =
+                export_all_textures(textures, rc_exe.as_deref(), &worker_cancel, &sender);
+            let _ = sender.send(BatchExportEvent::ModelDone {
+                name: BATCH_TEXTURES_NAME.to_owned(),
+                ok,
+                detail,
+            });
+        }
         for (position, job) in jobs.into_iter().enumerate() {
             if worker_cancel.load(Ordering::Relaxed) {
                 break;
@@ -1849,6 +1946,82 @@ mod tests {
         fs::remove_dir_all(&out).ok();
     }
 
+    /// Export All runs the texture stage (TIF + DDS for every loaded group)
+    /// before the first model, and reports it as its own summary line.
+    /// Ignored by default (needs Z: fixtures + RC); run with:
+    ///   set CE_RC_EXE=...\rc.exe
+    ///   cargo test -p texproc-gui -- --ignored --nocapture export_all_processes_textures
+    #[test]
+    #[ignore = "requires the Z: KB3D textures/FBX and a real RC.exe"]
+    fn export_all_processes_textures_before_models() {
+        let rc = PathBuf::from(std::env::var_os("CE_RC_EXE").expect("set CE_RC_EXE"));
+        let model = PathBuf::from(r"Z:\enchanted\output\KB3D_ENC_PropAxe_A_grp.fbx");
+        let sources = fs::read_dir(r"Z:\enchanted\KB3DTextures\4k")
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("KB3D_ENC_AtlasA_"))
+            })
+            .collect::<Vec<_>>();
+        assert!(!sources.is_empty(), "texture fixtures missing");
+        let scan = texproc::scan_inputs(&sources, &texproc::SuffixTable::embedded().unwrap()).unwrap();
+
+        let root = std::env::temp_dir().join(format!("texproc-gui-export-all-{}", std::process::id()));
+        let texture_dir = root.join("textures");
+        fs::create_dir_all(&texture_dir).unwrap();
+        let textures = AssociatedTextures {
+            scan,
+            settings: TextureSettings::default(),
+            output_dir: texture_dir.clone(),
+            generate_dds: true,
+            delete_tif: false,
+        };
+        let job = ModelJob {
+            name: "PropAxe".to_owned(),
+            input: model,
+            manifest: None,
+            overrides: None,
+            texture_dir: Some(texture_dir.clone()),
+            physicalize_overrides: BTreeMap::new(),
+            conversion: ConversionOverrides::default(),
+            associated: None,
+        };
+        let batch = start_batch_export(Some(textures), vec![job], Some(rc), root.clone(), false);
+        let mut done = Vec::new();
+        let mut texture_events = 0;
+        while let Ok(event) = batch.receiver.recv() {
+            match event {
+                BatchExportEvent::Textures { stage, .. } => {
+                    assert!(done.is_empty(), "texture progress after a stage finished: {stage}");
+                    texture_events += 1;
+                }
+                BatchExportEvent::Progress { .. } => {}
+                BatchExportEvent::ModelDone { name, ok, detail } => {
+                    eprintln!("done {name}: ok={ok} — {detail}");
+                    assert!(ok, "{name} failed: {detail}");
+                    done.push(name);
+                }
+                BatchExportEvent::Finished => break,
+            }
+        }
+        assert_eq!(done, [BATCH_TEXTURES_NAME, "PropAxe"]);
+        assert!(texture_events >= 2);
+        let count = |dir: &Path, ext: &str| {
+            fs::read_dir(dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)))
+                .count()
+        };
+        assert!(count(&texture_dir, "tif") > 0);
+        assert_eq!(count(&texture_dir, "dds"), count(&texture_dir, "tif"));
+        assert_eq!(count(&root, "cgf"), 1);
+        fs::remove_dir_all(&root).ok();
+    }
+
     /// R10 batch evidence: Export All over 3 real FBX (car + PropAxe + a KB3D
     /// building) through the batch worker, then re-export car alone through the
     /// single worker; car's deterministic outputs (.mtl, request .json) must be
@@ -1907,7 +2080,7 @@ mod tests {
             job("KB3D_ENC_PropAxe_A_grp.fbx", &propaxe),
             job("KB3D_ENC_BldgSmWindmill_A_grp.fbx", &kb3d),
         ];
-        let batch = start_batch_export(jobs, Some(rc.clone()), batch_dir.clone(), false);
+        let batch = start_batch_export(None, jobs, Some(rc.clone()), batch_dir.clone(), false);
         let mut ok_count = 0;
         while let Ok(event) = batch.receiver.recv() {
             match event {
@@ -1924,6 +2097,7 @@ mod tests {
                     assert!(ok, "batch model {name} failed: {detail}");
                     ok_count += 1;
                 }
+                BatchExportEvent::Textures { .. } => {}
                 BatchExportEvent::Finished => break,
             }
         }
